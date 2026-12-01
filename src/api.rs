@@ -56,6 +56,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(responses_endpoint))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -75,15 +76,45 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     }))
 }
 
+fn parse_model_context_override(model: Option<&str>) -> Option<usize> {
+    let m = model?.trim().to_lowercase();
+    for (suffix, ctx) in [
+        ("-16k", 16384),
+        ("-32k", 32768),
+        ("-64k", 65536),
+        ("-128k", 131072),
+        ("-256k", 262144),
+    ] {
+        if m.ends_with(suffix) {
+            return Some(ctx);
+        }
+    }
+    None
+}
+
 async fn list_models(State(st): State<AppState>) -> Json<Value> {
+    let ts = unix_ts();
+    let ids = [
+        st.model_id.clone(),
+        format!("{}-16k", st.model_id),
+        format!("{}-32k", st.model_id),
+        format!("{}-64k", st.model_id),
+        format!("{}-128k", st.model_id),
+    ];
+    let data: Vec<Value> = ids
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": ts,
+                "owned_by": "inkling-m5-rs"
+            })
+        })
+        .collect();
     Json(json!({
         "object": "list",
-        "data": [{
-            "id": st.model_id,
-            "object": "model",
-            "created": unix_ts(),
-            "owned_by": "inkling-m5-rs"
-        }]
+        "data": data
     }))
 }
 
@@ -133,6 +164,7 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
         .and_then(|v| v.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let context_limit = parse_model_context_override(oai.get("model").and_then(|v| v.as_str()));
 
     Ok(PreparedJob {
         req: WorkerRequest {
@@ -140,6 +172,7 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
             messages,
             tools,
             reasoning_effort: Some(effort),
+            context_limit,
             max_tokens,
             temperature: temp,
             top_p,
@@ -485,6 +518,12 @@ async fn responses_endpoint(State(st): State<AppState>, Json(body): Json<Value>)
         }
     }))
     .into_response()
+}
+
+async fn anthropic_count_tokens(Json(body): Json<Value>) -> Json<Value> {
+    let serialized = serde_json::to_string(&body).unwrap_or_default();
+    let est = (serialized.len() / 4).max(1);
+    Json(json!({ "input_tokens": est }))
 }
 
 async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>) -> Response {

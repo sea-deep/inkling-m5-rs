@@ -67,6 +67,8 @@ pub struct WorkerRequest {
     pub tools: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<usize>,
     pub max_tokens: usize,
     pub temperature: f64,
     pub top_p: f64,

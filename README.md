@@ -220,29 +220,33 @@ Both `./install.sh` (zero prerequisites) and `inkling install` are engineered li
 - **Hardware & Thermal Preflight:** Adapts cleanly across M5 (Metal 4 MPP), M1–M4 (standard MLX Metal fallback), 16 GB (defaults to `5.4GB` + `q4` KV), and 24+ GB (`8.9GB` option).
 - **Disk & Cache Intelligence:** Checks `statvfs` free GiB before downloading; reuses completed HF snapshots cleanly even when stale `.incomplete` blobs exist.
 - **Port Collision Auto-Resolution:** Probes TCP bind availability + `lsof` owner; reuses an already-healthy `inkling-m5-rs` instance or selects the next open port automatically.
-- **OpenCode (`GUI` vs `TUI`) Deep Merge:** Asks whether you want **TUI**, **GUI**, **Both**, or **Skip**; backs up `~/.config/opencode/opencode.json` before atomically merging `providers["inkling-local"]` using the verified OpenCode v2 schema (`https://opencode.ai/config.json`) while keeping existing `mcp` servers intact; validates via `opencode models --standalone`; reloads live OpenCode background service.
+- **OpenCode (`GUI` vs `TUI`) Deep Merge:** Asks whether you want **TUI**, **GUI**, **Both**, or **Skip**; backs up `~/.config/opencode/opencode.json` before atomically merging `providers["inkling-local"]` (with switchable **`16K` / `32K` / `64K` / `128K`** model tiers) using the verified OpenCode v2 schema (`https://opencode.ai/config.json`) while keeping existing `mcp` servers intact; validates via `opencode models --standalone`; reloads live OpenCode background service.
+- **Multi-Context Profiles (`16k`, `32k`, `64k`, `128k`):** `PagedInklingPool` allocates Q4 KV blocks lazily per token, so serving up to `128K` costs zero idle RAM while letting OpenCode / OpenAI clients pick `inkling-2-mini-16k`, `-32k`, `-64k`, or `-128k` on demand.
 
 ### CLI Commands
 
 ```bash
-# 1. Interactive fail-safe setup + OpenCode GUI/TUI wizard (supports --yes and --dry-run)
+# 1. Interactive fail-safe setup + context preset (16K/32K/64K/128K) + OpenCode GUI/TUI wizard
 inkling install
 inkling install --dry-run
-inkling install --yes --mode both
+inkling install --yes --context 64k --mode both
 
 # 2. Check Apple M5 hardware, Metal 4 MPP, swap, thermalState, and HF paths
 inkling doctor
 
 # 3. Start OpenAI (/v1/chat/completions, /v1/responses) + Anthropic (/v1/messages) API
-inkling serve --port 8080 --kv q4 --prefill-step 512 --dspark-draft-len 4 --reasoning-effort low
+inkling serve --port 8080 --context 64k --kv q4 --prefill-step 256 --dspark-draft-len 4 --reasoning-effort low
 
-# 4. Interactive terminal REPL
+# 4. Launch Claude Code directly against your local M5 Anthropic API
+inkling claude --dir ~/code/my-project
+
+# 5. Interactive terminal REPL
 inkling chat
 
-# 5. Reproducible API + coding/logic eval benchmark
+# 6. Reproducible API + coding/logic eval benchmark
 inkling bench --out bench/results/latest_rust_bench.json
 
-# 6. Manage background macOS LaunchAgent service (~/Library/LaunchAgents/dev.inkling.m5.plist)
+# 7. Manage background macOS LaunchAgent service (~/Library/LaunchAgents/dev.inkling.m5.plist)
 inkling service status
 inkling service logs -n 60
 inkling service stop

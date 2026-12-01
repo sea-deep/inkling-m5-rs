@@ -46,6 +46,7 @@ pub async fn run_chat_repl(
             messages: history.clone(),
             tools: None,
             reasoning_effort: Some(effort.clone()),
+            context_limit: None,
             max_tokens,
             temperature: 0.0,
             top_p: 1.0,

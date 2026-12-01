@@ -59,6 +59,9 @@ pub struct InstallArgs {
     /// Model checkpoint variant (auto selects 5.4GB on <=18GB Macs)
     #[arg(long, value_enum, default_value_t = ModelVariant::Auto)]
     pub model_variant: ModelVariant,
+    /// Context window preset or size (e.g. 16k, 32k, 64k, 128k, or 65536)
+    #[arg(long)]
+    pub context: Option<String>,
     /// Skip installing/starting the macOS launchd background service
     #[arg(long)]
     pub no_service: bool,
@@ -729,7 +732,7 @@ fn write_launchd_plist(
     <string>--dspark-draft-len</string>
     <string>4</string>
     <string>--prefill-step</string>
-    <string>512</string>
+    <string>256</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -801,7 +804,56 @@ fn bootstrap_launchd(st: &Style, plist_path: &Path) -> bool {
     }
 }
 
-/// Pure function to safely merge `inkling-local` into any existing OpenCode v2 config without dropping MCP servers or unrelated keys.
+pub fn parse_context_spec(raw: &str) -> Result<usize> {
+    let s = raw.trim().to_lowercase();
+    let val = if let Some(prefix) = s.strip_suffix('k') {
+        let num: usize = prefix
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid context window `{raw}`; expected e.g. 16k, 32k, 64k, 128k, or integer"))?;
+        num.saturating_mul(1024)
+    } else if let Some(prefix) = s.strip_suffix('m') {
+        let num: usize = prefix
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid context window `{raw}`"))?;
+        num.saturating_mul(1024 * 1024)
+    } else {
+        s.parse::<usize>()
+            .with_context(|| format!("Invalid context window `{raw}`; expected e.g. 16k, 32k, 64k, 128k, or integer"))?
+    };
+    if !(2048..=1_048_576).contains(&val) {
+        bail!("Context window {val} out of supported range (2048..=1048576)");
+    }
+    Ok(val)
+}
+
+fn build_opencode_model_entry(display_name: &str, context: usize) -> Value {
+    json!({
+        "name": display_name,
+        "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": {
+                "supported": true,
+                "toggle": true,
+                "effort": ["none", "minimal", "low", "medium", "high"]
+            }
+        },
+        "limit": {
+            "context": context,
+            "output": 4096
+        },
+        "cost": {
+            "input": 0,
+            "output": 0
+        }
+    })
+}
+
+/// Pure function to safely merge `inkling-local` (with 16K/32K/64K/128K tiers) into OpenCode v2 config without dropping MCP servers.
 pub fn merge_opencode_config(
     existing_json: Option<&str>,
     base_url: &str,
@@ -829,6 +881,23 @@ pub fn merge_opencode_config(
     }
     let providers_map = providers_val.as_object_mut().expect("object checked");
 
+    let mut models_map = Map::new();
+    models_map.insert(
+        model_id.to_string(),
+        build_opencode_model_entry(&format!("Inkling 2 Mini M5 ({}K default)", context / 1024), context),
+    );
+    for (suffix, ctx_len, label) in [
+        ("16k", 16384usize, "Inkling 2 Mini M5 (16K · fast/0-swap)"),
+        ("32k", 32768usize, "Inkling 2 Mini M5 (32K · balanced)"),
+        ("64k", 65536usize, "Inkling 2 Mini M5 (64K · agents)"),
+        ("128k", 131072usize, "Inkling 2 Mini M5 (128K · experimental max)"),
+    ] {
+        models_map.insert(
+            format!("{model_id}-{suffix}"),
+            build_opencode_model_entry(label, ctx_len),
+        );
+    }
+
     providers_map.insert(
         "inkling-local".to_string(),
         json!({
@@ -845,30 +914,7 @@ pub fn merge_opencode_config(
                 "supportsPromptCacheKey": true,
                 "streamUsage": true
             },
-            "models": {
-                model_id: {
-                    "name": format!("Inkling 2 Mini M5 ({}K ctx)", context / 1024),
-                    "capabilities": {
-                        "tools": true,
-                        "temperature": true,
-                        "input": ["text"],
-                        "output": ["text"],
-                        "reasoning": {
-                            "supported": true,
-                            "toggle": true,
-                            "effort": ["none", "minimal", "low", "medium", "high"]
-                        }
-                    },
-                    "limit": {
-                        "context": context,
-                        "output": 4096
-                    },
-                    "cost": {
-                        "input": 0,
-                        "output": 0
-                    }
-                }
-            }
+            "models": Value::Object(models_map)
         }),
     );
 
@@ -1148,7 +1194,7 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
             }
         }
     };
-    let (model_repo, drafter_file, rec_context) = if chosen_variant == 1 {
+    let (model_repo, drafter_file, default_ctx) = if chosen_variant == 1 {
         if snap.mem_total_gb < 20.0 {
             st.warn(
                 "W005",
@@ -1158,9 +1204,53 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
                 "If you experience <15 tok/s, re-run with `--model-variant 5.4gb`.",
             );
         }
-        (ALT_MODEL_8P9_REPO, ALT_DRAFTER_8P9_FILE, 8192usize)
+        (ALT_MODEL_8P9_REPO, ALT_DRAFTER_8P9_FILE, if snap.mem_total_gb >= 23.0 { 32768usize } else { 16384usize })
     } else {
-        (DEFAULT_MODEL_REPO, DEFAULT_DRAFTER_FILE, 16384usize)
+        (DEFAULT_MODEL_REPO, DEFAULT_DRAFTER_FILE, 65536usize)
+    };
+
+    let rec_context = if let Some(ref raw_ctx) = args.context {
+        parse_context_spec(raw_ctx)?
+    } else if args.yes {
+        default_ctx
+    } else {
+        let def_idx = match default_ctx {
+            16384 => 2,
+            32768 => 1,
+            _ => 0,
+        };
+        let pick = ask_choice(
+            &st,
+            "Select default context window preset (OpenCode/API also exposes all 16K/32K/64K/128K variants):",
+            &[
+                ("64K", "65,536 tokens — fits Claude Code (24K tools) & OpenCode; lazy Q4 KV pool"),
+                ("32K", "32,768 tokens — balanced multi-file coding on 16 GB"),
+                ("16K", "16,384 tokens — fastest turnaround & guaranteed 0 swapouts through 8K"),
+                ("128K", "131,072 tokens — experimental max window (lazy KV; swap rises past ~20K)"),
+                ("Custom", "enter an explicit size such as 24k, 48k, 96k, or 256k"),
+            ],
+            def_idx,
+            args.yes,
+        );
+        match pick {
+            0 => 65536,
+            1 => 32768,
+            2 => 16384,
+            3 => 131072,
+            _ => loop {
+                let raw = prompt_line("  Enter context window (e.g. 24k, 48k, 96k, 256k): ")
+                    .unwrap_or_else(|| "64k".to_string());
+                match parse_context_spec(&raw) {
+                    Ok(v) => break v,
+                    Err(e) => println!("  {} {e}", st.paint("1;33", "hint:")),
+                }
+            },
+        }
+    };
+    let server_max_context = if chosen_variant == 0 {
+        rec_context.max(131_072)
+    } else {
+        rec_context
     };
 
     // 3. Python MLX environment + HF weights
@@ -1209,15 +1299,15 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
     let base_url = format!("http://{}:{chosen_port}/v1", args.host);
     let model_id = "inkling-2-mini";
 
-    // 6. Optional persistent LaunchAgent service
+    // 6. Optional persistent LaunchAgent service (updates plist & reloads cleanly)
     let mut service_running = reuse_existing_server;
-    if !args.no_service && !reuse_existing_server {
-        let want_service = ask_yes_no(
-            &st,
-            &format!("Install & start macOS background API service on http://{}:{chosen_port}?", args.host),
-            true,
-            args.yes,
-        );
+    if !args.no_service {
+        let prompt = if reuse_existing_server {
+            format!("Refresh LaunchAgent config (context={rec_context}) on http://{}:{chosen_port}?", args.host)
+        } else {
+            format!("Install & start macOS background API service on http://{}:{chosen_port}?", args.host)
+        };
+        let want_service = ask_yes_no(&st, &prompt, true, args.yes);
         if want_service {
             if args.dry_run {
                 st.step(
@@ -1234,7 +1324,7 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
                     drafter_file,
                     &kv,
                     &args.effort,
-                    rec_context,
+                    server_max_context,
                 )?;
                 st.step("Created", &format!("LaunchAgent {}", plist.display()));
                 service_running = bootstrap_launchd(&st, &plist);
@@ -1382,6 +1472,99 @@ pub async fn run_service(cmd: ServiceCmd) -> Result<()> {
     }
 }
 
+#[derive(Debug, Args, Clone)]
+pub struct ClaudeArgs {
+    /// Local API server port
+    #[arg(long, default_value_t = 8080)]
+    pub port: u16,
+    /// Reasoning effort level (low, medium, high)
+    #[arg(long, default_value = "low")]
+    pub effort: String,
+    /// Pass full built-in toolset instead of lean coding tools (higher Turn-1 prefill)
+    #[arg(long)]
+    pub full_tools: bool,
+    /// Working directory to launch Claude Code in
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Extra positional arguments forwarded directly to `claude`
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub extra: Vec<String>,
+}
+
+pub async fn run_claude(args: ClaudeArgs) -> Result<()> {
+    let st = Style::detect();
+    let Some(claude_bin) = which_bin("claude") else {
+        st.err(
+            "E040",
+            "`claude` CLI (Claude Code) was not found in PATH",
+            "which claude",
+            "Required to launch Claude Code against http://127.0.0.1.",
+            "Install Claude Code via `brew install --cask claude-code` or https://claude.ai/code.",
+        );
+        bail!("claude binary not found");
+    };
+
+    if probe_inkling_health("127.0.0.1", args.port).await.is_none() {
+        let plist = launchd_plist_path();
+        if plist.exists() {
+            st.step("Starting", &format!("Bootstrapping {LAUNCHD_LABEL} for port {}", args.port));
+            let _ = bootstrap_launchd(&st, &plist);
+            for _ in 0..45 {
+                if probe_inkling_health("127.0.0.1", args.port).await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        if probe_inkling_health("127.0.0.1", args.port).await.is_none() {
+            st.err(
+                "E041",
+                &format!("No running inkling server responded on http://127.0.0.1:{}/health", args.port),
+                &format!("http://127.0.0.1:{}", args.port),
+                "Claude Code needs the local Anthropic /v1/messages endpoint up first.",
+                &format!("Start it in another tab with `inkling serve --port {}` or run `inkling service start`.", args.port),
+            );
+            bail!("inkling server not running on port {}", args.port);
+        }
+    }
+
+    let base_url = format!("http://127.0.0.1:{}", args.port);
+    let mut cmd = Command::new(&claude_bin);
+    cmd.env("ANTHROPIC_BASE_URL", &base_url)
+        .env("ANTHROPIC_API_KEY", "local")
+        .env("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
+        .env("ANTHROPIC_SMALL_FAST_MODEL", "claude-haiku-4-5-20251001")
+        .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5-20251001")
+        .env("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-haiku-4-5-20251001")
+        .env("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-haiku-4-5-20251001")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .args([
+            "--model",
+            "claude-haiku-4-5-20251001",
+            "--effort",
+            &args.effort,
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--setting-sources",
+            "",
+        ]);
+    if !args.full_tools {
+        cmd.args(["--tools", "Bash,Read,Edit,Write,Glob,Grep"]);
+    }
+    if let Some(ref d) = args.dir {
+        cmd.current_dir(d);
+    }
+    cmd.args(&args.extra);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let status = cmd.status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,12 +1602,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_context_spec_accepts_shorthand_and_bounds() {
+        assert_eq!(parse_context_spec("16k").unwrap(), 16384);
+        assert_eq!(parse_context_spec("32K").unwrap(), 32768);
+        assert_eq!(parse_context_spec("64k").unwrap(), 65536);
+        assert_eq!(parse_context_spec("128k").unwrap(), 131072);
+        assert_eq!(parse_context_spec("49152").unwrap(), 49152);
+        assert!(parse_context_spec("512").is_err());
+        assert!(parse_context_spec("abc").is_err());
+    }
+
+    #[test]
     fn merge_creates_clean_schema_from_empty() {
         let out = merge_opencode_config(
             None,
             "http://127.0.0.1:8081/v1",
             "inkling-2-mini",
-            8192,
+            65536,
             true,
         )
         .unwrap();
@@ -1434,6 +1628,10 @@ mod tests {
         assert_eq!(
             val["providers"]["inkling-local"]["compatibility"]["reasoningField"].as_str(),
             Some("reasoning_content")
+        );
+        assert_eq!(
+            val["providers"]["inkling-local"]["models"]["inkling-2-mini-128k"]["limit"]["context"].as_u64(),
+            Some(131072)
         );
     }
 

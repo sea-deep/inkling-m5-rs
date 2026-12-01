@@ -56,11 +56,11 @@ def main() -> int:
     ap.add_argument("--socket", required=True)
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--drafter-file", required=True)
-    ap.add_argument("--context", type=int, default=16384)
+    ap.add_argument("--context", type=int, default=65536)
     ap.add_argument("--max-batch", type=int, default=4)
     ap.add_argument("--dspark-max-batch", type=int, default=4)
     ap.add_argument("--dspark-draft-len", type=int, default=4)
-    ap.add_argument("--prefill-step", type=int, default=512)
+    ap.add_argument("--prefill-step", type=int, default=256)
     ap.add_argument("--reasoning-effort", default="medium")
     ap.add_argument("--no-prefix-cache", action="store_true")
     ap.add_argument("--no-warmup", action="store_true")
@@ -185,18 +185,19 @@ def main() -> int:
             if not prompt_ids:
                 send_msg({"id": rid, "event": "error", "status": 400, "message": "empty prompt"})
                 return
-            if len(prompt_ids) >= args.context:
+            eff_ctx = min(args.context, int(req.get("context_limit") or args.context))
+            if len(prompt_ids) >= eff_ctx:
                 send_msg({
                     "id": rid,
                     "event": "error",
                     "status": 400,
-                    "message": f"prompt ({len(prompt_ids)} tokens) exceeds context ({args.context})",
+                    "message": f"prompt ({len(prompt_ids)} tokens) exceeds context ({eff_ctx})",
                 })
                 return
             req_max = int(req.get("max_tokens") or 2048)
             job = {
                 "ids": prompt_ids,
-                "max_tokens": min(req_max, args.context - len(prompt_ids)),
+                "max_tokens": min(req_max, eff_ctx - len(prompt_ids)),
                 "temp": float(req.get("temperature") or 0.0),
                 "top_p": float(req.get("top_p") if req.get("top_p") is not None else 1.0),
                 "top_k": min(int(req.get("top_k") or 0), vocab_order_size),

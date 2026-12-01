@@ -195,6 +195,13 @@ pub fn anthropic_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> 
             .as_object()
             .ok_or_else(|| ApiError::bad_request("each message must be an object"))?;
         let role = mobj.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "system" {
+            let sys_txt = extract_text_content(mobj.get("content").unwrap_or(&Value::Null));
+            if !sys_txt.is_empty() {
+                out_msgs.push(json!({"role": "system", "content": sys_txt}));
+            }
+            continue;
+        }
         if role != "user" && role != "assistant" {
             return Err(ApiError::bad_request(format!(
                 "unsupported Anthropic role: {role}"
@@ -304,6 +311,10 @@ pub fn anthropic_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> 
         match thinking.get("type").and_then(|v| v.as_str()) {
             Some("disabled") => {
                 oai.insert("reasoning_effort".into(), Value::String("none".into()));
+            }
+            Some("adaptive") => {
+                oai.entry("reasoning_effort".to_string())
+                    .or_insert_with(|| Value::String("low".into()));
             }
             Some("enabled") => {
                 let budget = thinking

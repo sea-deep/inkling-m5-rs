@@ -46,7 +46,7 @@ enum Cmd {
         port: u16,
         #[arg(long, default_value = "inkling-2-mini")]
         model_id: String,
-        #[arg(long, default_value_t = 16384)]
+        #[arg(long, default_value = "65536", value_parser = install::parse_context_spec)]
         context: usize,
         #[arg(long, default_value_t = 4)]
         max_batch: usize,
@@ -54,7 +54,7 @@ enum Cmd {
         dspark_max_batch: usize,
         #[arg(long, default_value_t = 4)]
         dspark_draft_len: usize,
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = 256)]
         prefill_step: usize,
         #[arg(long, default_value = "medium")]
         reasoning_effort: String,
@@ -65,7 +65,7 @@ enum Cmd {
     },
     /// Interactive streaming terminal chat REPL
     Chat {
-        #[arg(long, default_value_t = 16384)]
+        #[arg(long, default_value = "65536", value_parser = install::parse_context_spec)]
         context: usize,
         #[arg(long, default_value_t = 2048)]
         max_tokens: usize,
@@ -90,6 +90,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: install::ServiceCmd,
     },
+    /// Launch Claude Code wired cleanly to the local Inkling M5 Anthropic API
+    Claude(install::ClaudeArgs),
 }
 
 #[tokio::main]
@@ -129,6 +131,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Install(args) => install::run_install(args).await,
         Cmd::Service { cmd } => install::run_service(cmd).await,
+        Cmd::Claude(args) => install::run_claude(args).await,
         Cmd::Serve {
             host,
             port,
