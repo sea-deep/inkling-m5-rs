@@ -1,0 +1,431 @@
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: u16,
+    pub message: String,
+    pub etype: String,
+}
+
+impl ApiError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            message: msg.into(),
+            etype: "invalid_request_error".to_string(),
+        }
+    }
+}
+
+pub fn extract_text_content(content: &Value) -> String {
+    match content {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut out = String::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                } else if let Some(obj) = item.as_object() {
+                    let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(t, "text" | "input_text" | "output_text") {
+                        if let Some(txt) = obj.get("text").and_then(|v| v.as_str()) {
+                            out.push_str(txt);
+                        }
+                    } else if matches!(t, "image_url" | "image" | "input_image") {
+                        out.push_str("[image omitted: text-only M5 runtime]");
+                    }
+                }
+            }
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+pub fn normalize_openai_messages(raw: &Value) -> Result<Vec<Value>, ApiError> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| ApiError::bad_request("messages must be a non-empty list"))?;
+    if arr.is_empty() {
+        return Err(ApiError::bad_request("messages must be a non-empty list"));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("each message must be an object"))?;
+        let mut copy = obj.clone();
+        if let Some(c) = obj.get("content") {
+            copy.insert("content".to_string(), Value::String(extract_text_content(c)));
+        } else {
+            copy.insert("content".to_string(), Value::String(String::new()));
+        }
+        out.push(Value::Object(copy));
+    }
+    Ok(out)
+}
+
+fn canonical_tool_sig(args: &Value) -> String {
+    let parsed = match args {
+        Value::String(s) if !s.trim().is_empty() => {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone()))
+        }
+        other => other.clone(),
+    };
+    let raw = serde_json::to_string(&parsed).unwrap_or_default();
+    let stripped_digits: String = raw.chars().filter(|c| !c.is_ascii_digit()).collect();
+    stripped_digits
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Detect stuck agent tool-call loops and append a transient user nudge.
+pub fn apply_repetition_guard(messages: &mut Vec<Value>) {
+    const MIN_STREAK: usize = 6;
+    const MAX_RESULT_CHARS: usize = 200;
+    if messages.len() < 2 * MIN_STREAK {
+        return;
+    }
+    let mut streak = 0usize;
+    let mut tool_name: Option<String> = None;
+    let mut arg_sig: Option<String> = None;
+    let mut i = messages.len() - 1;
+    while i >= 1 {
+        let m_tool = &messages[i];
+        let m_asst = &messages[i - 1];
+        if m_tool.get("role").and_then(|v| v.as_str()) != Some("tool")
+            || m_asst.get("role").and_then(|v| v.as_str()) != Some("assistant")
+        {
+            break;
+        }
+        let Some(calls) = m_asst.get("tool_calls").and_then(|v| v.as_array()) else {
+            break;
+        };
+        if calls.len() != 1 {
+            break;
+        }
+        let res_len = m_tool
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .len();
+        if res_len > MAX_RESULT_CHARS {
+            break;
+        }
+        let fn_obj = calls[0].get("function").and_then(|v| v.as_object());
+        let name = fn_obj
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if name.is_empty() {
+            break;
+        }
+        let sig = canonical_tool_sig(
+            fn_obj
+                .and_then(|f| f.get("arguments"))
+                .unwrap_or(&Value::Null),
+        );
+        match (&tool_name, &arg_sig) {
+            (None, None) => {
+                tool_name = Some(name.to_string());
+                arg_sig = Some(sig);
+            }
+            (Some(tn), Some(asig)) if tn == name && asig == &sig => {}
+            _ => break,
+        }
+        streak += 1;
+        if i < 2 {
+            break;
+        }
+        i -= 2;
+    }
+    if streak >= MIN_STREAK {
+        if let Some(name) = tool_name {
+            messages.push(json!({
+                "role": "user",
+                "content": format!("You have made nearly the same {name} call {streak} times in a row. Try a different step or give your answer.")
+            }));
+        }
+    }
+}
+
+pub fn extract_tool_names(req: &Map<String, Value>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
+        for t in tools {
+            if let Some(name) = t
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+            {
+                names.insert(name.to_string());
+            } else if let Some(name) = t.get("name").and_then(|n| n.as_str()) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+pub fn anthropic_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> {
+    let obj = req
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
+    let raw_msgs = obj
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ApiError::bad_request("messages must be a non-empty list"))?;
+    if raw_msgs.is_empty() {
+        return Err(ApiError::bad_request("messages must be a non-empty list"));
+    }
+    let mut out_msgs = Vec::new();
+    if let Some(sys) = obj.get("system") {
+        let sys_txt = extract_text_content(sys);
+        if !sys_txt.is_empty() {
+            out_msgs.push(json!({"role": "system", "content": sys_txt}));
+        }
+    }
+    for m in raw_msgs {
+        let mobj = m
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("each message must be an object"))?;
+        let role = mobj.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            return Err(ApiError::bad_request(format!(
+                "unsupported Anthropic role: {role}"
+            )));
+        }
+        let content = mobj.get("content").unwrap_or(&Value::Null);
+        if content.is_string() || content.is_null() {
+            out_msgs.push(json!({"role": role, "content": content.as_str().unwrap_or("")}));
+            continue;
+        }
+        let blocks = content
+            .as_array()
+            .ok_or_else(|| ApiError::bad_request("message content must be string or array"))?;
+        if role == "assistant" {
+            let mut texts = String::new();
+            let mut thinks = Vec::new();
+            let mut calls = Vec::new();
+            for blk in blocks {
+                let btype = blk.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match btype {
+                    "text" => texts.push_str(blk.get("text").and_then(|v| v.as_str()).unwrap_or("")),
+                    "thinking" => thinks.push(
+                        blk.get("thinking")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    ),
+                    "tool_use" => {
+                        let name = blk
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| ApiError::bad_request("tool_use requires name"))?;
+                        let inp = blk.get("input").cloned().unwrap_or_else(|| json!({}));
+                        let id = blk
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                format!("call_{}", &Uuid::new_v4().simple().to_string()[..24])
+                            });
+                        calls.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": serde_json::to_string(&inp).unwrap_or_else(|_| "{}".to_string())
+                            }
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            let mut am = Map::new();
+            am.insert("role".into(), Value::String("assistant".into()));
+            am.insert("content".into(), Value::String(texts));
+            if !thinks.is_empty() {
+                am.insert("reasoning_content".into(), Value::String(thinks.join("\n\n")));
+            }
+            if !calls.is_empty() {
+                am.insert("tool_calls".into(), Value::Array(calls));
+            }
+            out_msgs.push(Value::Object(am));
+        } else {
+            let mut user_parts = String::new();
+            for blk in blocks {
+                let btype = blk.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match btype {
+                    "tool_result" => {
+                        if !user_parts.is_empty() {
+                            out_msgs.push(json!({"role": "user", "content": std::mem::take(&mut user_parts)}));
+                        }
+                        let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let txt = extract_text_content(blk.get("content").unwrap_or(&Value::Null));
+                        out_msgs.push(json!({"role": "tool", "tool_call_id": tid, "content": txt}));
+                    }
+                    "text" => user_parts.push_str(blk.get("text").and_then(|v| v.as_str()).unwrap_or("")),
+                    "image" => user_parts.push_str("[image omitted: text-only M5 runtime]"),
+                    _ => {}
+                }
+            }
+            if !user_parts.is_empty()
+                || out_msgs
+                    .last()
+                    .and_then(|v| v.get("role"))
+                    .and_then(|v| v.as_str())
+                    != Some("tool")
+            {
+                out_msgs.push(json!({"role": "user", "content": user_parts}));
+            }
+        }
+    }
+
+    let mut oai = Map::new();
+    oai.insert("messages".into(), Value::Array(out_msgs));
+    for key in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_prompt"] {
+        if let Some(v) = obj.get(key) {
+            oai.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(effort) = obj
+        .get("reasoning_effort")
+        .or_else(|| obj.get("output_config").and_then(|c| c.get("effort")))
+    {
+        oai.insert("reasoning_effort".into(), effort.clone());
+    } else if let Some(thinking) = obj.get("thinking").and_then(|v| v.as_object()) {
+        match thinking.get("type").and_then(|v| v.as_str()) {
+            Some("disabled") => {
+                oai.insert("reasoning_effort".into(), Value::String("none".into()));
+            }
+            Some("enabled") => {
+                let budget = thinking
+                    .get("budget_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(2048);
+                let eff = if budget <= 0 {
+                    "none"
+                } else if budget <= 1024 {
+                    "low"
+                } else if budget <= 4096 {
+                    "medium"
+                } else {
+                    "high"
+                };
+                oai.insert("reasoning_effort".into(), Value::String(eff.into()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
+        let mut oai_tools = Vec::with_capacity(tools.len());
+        for t in tools {
+            let name = t
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("each Anthropic tool requires name"))?;
+            let mut fn_obj = Map::new();
+            fn_obj.insert("name".into(), Value::String(name.into()));
+            if let Some(desc) = t.get("description") {
+                fn_obj.insert("description".into(), desc.clone());
+            }
+            if let Some(schema) = t.get("input_schema") {
+                fn_obj.insert("parameters".into(), schema.clone());
+            }
+            oai_tools.push(json!({"type": "function", "function": Value::Object(fn_obj)}));
+        }
+        oai.insert("tools".into(), Value::Array(oai_tools));
+    }
+    Ok(oai)
+}
+
+pub fn responses_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> {
+    let obj = req
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
+    let mut out_msgs = Vec::new();
+    if let Some(instr) = obj.get("instructions").and_then(|v| v.as_str()) {
+        if !instr.is_empty() {
+            out_msgs.push(json!({"role": "system", "content": instr}));
+        }
+    }
+    match obj.get("input").unwrap_or(&Value::Null) {
+        Value::String(s) => out_msgs.push(json!({"role": "user", "content": s})),
+        Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out_msgs.push(json!({"role": "user", "content": s}));
+                    continue;
+                }
+                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("message");
+                match itype {
+                    "function_call" => {
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                        let cid = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                        out_msgs.push(json!({
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"id": cid, "type": "function", "function": {"name": name, "arguments": args}}]
+                        }));
+                    }
+                    "function_call_output" => {
+                        let cid = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let out_txt = extract_text_content(item.get("output").unwrap_or(&Value::Null));
+                        out_msgs.push(json!({"role": "tool", "tool_call_id": cid, "content": out_txt}));
+                    }
+                    _ => {
+                        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                        let txt = extract_text_content(item.get("content").unwrap_or(&Value::Null));
+                        out_msgs.push(json!({"role": role, "content": txt}));
+                    }
+                }
+            }
+        }
+        _ => return Err(ApiError::bad_request("input must be string or array")),
+    }
+    let mut oai = Map::new();
+    oai.insert("messages".into(), Value::Array(out_msgs));
+    if let Some(m) = obj.get("max_output_tokens") {
+        oai.insert("max_tokens".into(), m.clone());
+    }
+    for key in ["temperature", "top_p", "stream", "cache_prompt"] {
+        if let Some(v) = obj.get(key) {
+            oai.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(eff) = obj.get("reasoning").and_then(|r| r.get("effort")) {
+        oai.insert("reasoning_effort".into(), eff.clone());
+    }
+    if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
+        let mut oai_tools = Vec::new();
+        for t in tools {
+            if t.get("type").and_then(|v| v.as_str()) == Some("function") {
+                if t.get("function").is_some() {
+                    oai_tools.push(t.clone());
+                } else if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                    let mut fn_obj = Map::new();
+                    fn_obj.insert("name".into(), Value::String(name.into()));
+                    if let Some(d) = t.get("description") {
+                        fn_obj.insert("description".into(), d.clone());
+                    }
+                    if let Some(p) = t.get("parameters") {
+                        fn_obj.insert("parameters".into(), p.clone());
+                    }
+                    oai_tools.push(json!({"type": "function", "function": Value::Object(fn_obj)}));
+                }
+            }
+        }
+        if !oai_tools.is_empty() {
+            oai.insert("tools".into(), Value::Array(oai_tools));
+        }
+    }
+    Ok(oai)
+}

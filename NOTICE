@@ -1,0 +1,35 @@
+inkling-m5-rs
+Copyright 2026 Dipak Agrahari
+
+This project builds on and integrates the following open-source projects and model weights:
+
+1. Inkling 2 Mini (thinkingmachines/Inkling-2-Mini)
+   - Author: Thinking Machines Lab, Inc.
+   - License: Apache License 2.0
+   - URL: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+
+2. LookAtMyQuant (lamq / runtime_mlx / SpecEvolve M5 Metal 4 kernels)
+   - Author: ShinMegamiBoson
+   - License: MIT License
+   - URL: https://github.com/ShinMegamiBoson/lookatmyquant
+   - Models: shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB,
+             shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB,
+             shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter
+
+3. Apple MLX & MLX-LM
+   - Author: Apple Machine Learning Research
+   - License: MIT License
+   - URL: https://github.com/ml-explore/mlx
+
+4. OpenCode Harness Integration (TUI & Desktop GUI)
+   - URL: https://opencode.ai
+   - Config Schema: https://opencode.ai/config.json
+
+5. Ecosystem Benchmarks & Comparative Research References
+   - oMLX (jundot/omlx, Apache-2.0): https://github.com/jundot/omlx
+   - Nuemac (TechGuardCoders/nuemac): https://github.com/TechGuardCoders/nuemac
+   - MTPLX (youssofal/MTPLX, Apache-2.0): https://github.com/youssofal/MTPLX
+   - inkling2-mlx (internet-projects/inkling2-mlx): https://github.com/internet-projects/inkling2-mlx
+   - LocallyInferred DWQ (LocallyInferred/Inkling-2-Mini-MLX-3.1bpw-DWQ): https://huggingface.co/LocallyInferred/Inkling-2-Mini-MLX-3.1bpw-DWQ
+   - TechGuard TG-MLX: https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX
+   - Omko AppleSilicon MLX: https://huggingface.co/omko-ai/Inkling-2-Mini-AppleSilicon-MLX

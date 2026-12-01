@@ -1,0 +1,42 @@
+[
+  {
+    "prefill_chunk": 256,
+    "ttft_s": 19.44,
+    "prompt_tps": 210.9,
+    "decode_tok_s": 23.74,
+    "peak_gb": 7.563,
+    "swapins_delta": 1961,
+    "swapouts_delta": 0,
+    "needle": true
+  },
+  {
+    "prefill_chunk": 512,
+    "ttft_s": 17.20,
+    "prompt_tps": 238.4,
+    "decode_tok_s": 21.02,
+    "peak_gb": 7.919,
+    "swapins_delta": 161,
+    "swapouts_delta": 0,
+    "needle": true
+  },
+  {
+    "prefill_chunk": 1024,
+    "ttft_s": 18.99,
+    "prompt_tps": 215.9,
+    "decode_tok_s": 16.94,
+    "peak_gb": 8.245,
+    "swapins_delta": 32489,
+    "swapouts_delta": 50296,
+    "needle": true
+  },
+  {
+    "prefill_chunk": -1,
+    "ttft_s": 23.27,
+    "prompt_tps": 176.6,
+    "decode_tok_s": 10.71,
+    "peak_gb": 9.110,
+    "swapins_delta": 28802,
+    "swapouts_delta": 52076,
+    "needle": true
+  }
+]

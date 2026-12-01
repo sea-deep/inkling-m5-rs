@@ -1,0 +1,67 @@
+{
+  "device": {
+    "resource_limit": 499000,
+    "max_buffer_length": 9534832640,
+    "architecture": "applegpu_g17g",
+    "memory_size": 17179869184,
+    "max_recommended_working_set_size": 12713115648,
+    "device_name": "Apple M5"
+  },
+  "model_repo": "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB",
+  "mpp_enabled": true,
+  "kv_mode": "q4",
+  "drafter_file": "mtp_4bit_5p4gb_v2.safetensors",
+  "trim_blen": true,
+  "shared_loop_kv": false,
+  "load_s": 4.593,
+  "baseline_snapshot": {
+    "timestamp": 1796162757.997953,
+    "rss_mb": 4723.2,
+    "mlx_active_gb": 5.336,
+    "mlx_peak_gb": 5.436,
+    "swap_used_mb": 2217.62,
+    "swap_total_mb": 3072.0,
+    "swapins": 14487365,
+    "swapouts": 16113247,
+    "memory_pressure": 0,
+    "memorystatus_level": 41,
+    "thermal_warning": "fair (1)"
+  },
+  "eval": [
+    {
+      "name": "code_merge_intervals",
+      "passed": true,
+      "detail": "PASS",
+      "decode_tok_s": 14.24,
+      "generated_tokens": 653
+    },
+    {
+      "name": "code_lru_cache",
+      "passed": true,
+      "detail": "PASS",
+      "decode_tok_s": 20.61,
+      "generated_tokens": 677
+    },
+    {
+      "name": "code_topo_sort",
+      "passed": true,
+      "detail": "PASS",
+      "decode_tok_s": 19.58,
+      "generated_tokens": 621
+    },
+    {
+      "name": "math_train",
+      "passed": false,
+      "detail": "got='124', expected='74.4'",
+      "decode_tok_s": 16.57,
+      "generated_tokens": 611
+    },
+    {
+      "name": "logic_knights",
+      "passed": true,
+      "detail": "got='1', expected='1'",
+      "decode_tok_s": 14.89,
+      "generated_tokens": 794
+    }
+  ]
+}

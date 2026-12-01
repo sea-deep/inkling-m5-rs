@@ -1,0 +1,80 @@
+[
+  {
+    "name": "serial",
+    "trim": "0",
+    "therm_before": "1",
+    "therm_after": "1",
+    "decode_tok_s": 15.02,
+    "tpc": null,
+    "ttft_s": 0.5277,
+    "peak_gb": 10.007,
+    "si": 3650,
+    "so": 0,
+    "lvl": 13
+  },
+  {
+    "name": "adapt_trim0",
+    "trim": "0",
+    "therm_before": "1",
+    "therm_after": "1",
+    "decode_tok_s": 12.76,
+    "tpc": 3.04,
+    "ttft_s": 0.3994,
+    "peak_gb": 10.004,
+    "si": 36729,
+    "so": 23152,
+    "lvl": 11
+  },
+  {
+    "name": "adapt_trim1",
+    "trim": "1",
+    "therm_before": "1",
+    "therm_after": "1",
+    "decode_tok_s": 11.78,
+    "tpc": 3.07,
+    "ttft_s": 0.6763,
+    "peak_gb": 10.004,
+    "si": 24161,
+    "so": 31364,
+    "lvl": 11
+  },
+  {
+    "name": "dlen5_trim1",
+    "trim": "1",
+    "therm_before": "1",
+    "therm_after": "1",
+    "decode_tok_s": 13.18,
+    "tpc": 2.63,
+    "ttft_s": 3.471,
+    "peak_gb": 10.004,
+    "si": 36857,
+    "so": 23572,
+    "lvl": 11
+  },
+  {
+    "name": "dlen6_trim1",
+    "trim": "1",
+    "therm_before": "1",
+    "therm_after": "1",
+    "decode_tok_s": 15.73,
+    "tpc": 3.04,
+    "ttft_s": 2.7415,
+    "peak_gb": 10.004,
+    "si": 16144,
+    "so": 20992,
+    "lvl": 12
+  },
+  {
+    "name": "dlen4_trim1",
+    "trim": "1",
+    "therm_before": "1",
+    "therm_after": "1",
+    "decode_tok_s": 15.7,
+    "tpc": 2.5,
+    "ttft_s": 0.6574,
+    "peak_gb": 10.005,
+    "si": 8759,
+    "so": 8464,
+    "lvl": 12
+  }
+]

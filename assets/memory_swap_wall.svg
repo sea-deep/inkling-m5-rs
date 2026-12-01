@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="350" viewBox="0 0 860 350">
+<defs><style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+</style></defs>
+<rect width="860" height="350" rx="12" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="34" fill="#f0f6fc" font-size="17" font-weight="700">Live 16 GB Memory Envelope: 5.4 GB vs 8.9 GB (with Desktop Apps Active)</text>
+<text x="24" y="56" fill="#8b949e" font-size="12">Peak MLX GPU memory (GB) and paging behavior · ~6.8–7.9 GB free physical RAM baseline</text>
+<line x1="235.0" y1="78" x2="235.0" y2="326" stroke="#21262d" stroke-width="1"/>
+<text x="235.0" y="342" fill="#8b949e" font-size="11" text-anchor="middle">0</text>
+<line x1="363.8" y1="78" x2="363.8" y2="326" stroke="#21262d" stroke-width="1"/>
+<text x="363.8" y="342" fill="#8b949e" font-size="11" text-anchor="middle">3</text>
+<line x1="492.5" y1="78" x2="492.5" y2="326" stroke="#21262d" stroke-width="1"/>
+<text x="492.5" y="342" fill="#8b949e" font-size="11" text-anchor="middle">6</text>
+<line x1="621.2" y1="78" x2="621.2" y2="326" stroke="#21262d" stroke-width="1"/>
+<text x="621.2" y="342" fill="#8b949e" font-size="11" text-anchor="middle">9</text>
+<line x1="750.0" y1="78" x2="750.0" y2="326" stroke="#21262d" stroke-width="1"/>
+<text x="750.0" y="342" fill="#8b949e" font-size="11" text-anchor="middle">12</text>
+<text x="223" y="102" fill="#c9d1d9" font-size="12" text-anchor="end">5.4GB · Short DSpark</text>
+<rect x="235" y="86" width="279.4" height="24" rx="5" fill="#3fb950"/>
+<text x="522.4" y="102" fill="#f0f6fc" font-size="12" font-weight="600">6.51 GB  <tspan fill="#8b949e" font-weight="400">36.34 tok/s · 0 swapouts</tspan></text>
+<text x="223" y="140" fill="#c9d1d9" font-size="12" text-anchor="end">5.4GB · 4K Prefill (chunk=256)</text>
+<rect x="235" y="124" width="322.7" height="24" rx="5" fill="#3fb950"/>
+<text x="565.7" y="140" fill="#f0f6fc" font-size="12" font-weight="600">7.52 GB  <tspan fill="#8b949e" font-weight="400">15.10 tok/s · 0 swapouts · q4 KV</tspan></text>
+<text x="223" y="178" fill="#c9d1d9" font-size="12" text-anchor="end">5.4GB · 8K Prefill (chunk=512)</text>
+<rect x="235" y="162" width="341.2" height="24" rx="5" fill="#58a6ff"/>
+<text x="584.2" y="178" fill="#f0f6fc" font-size="12" font-weight="600">7.95 GB  <tspan fill="#8b949e" font-weight="400">22.45 tok/s · 0 swapouts · q4 KV</tspan></text>
+<text x="223" y="216" fill="#c9d1d9" font-size="12" text-anchor="end">5.4GB · 16K Prefill (chunk=256)</text>
+<rect x="235" y="200" width="333.0" height="24" rx="5" fill="#58a6ff"/>
+<text x="576.0" y="216" fill="#f0f6fc" font-size="12" font-weight="600">7.76 GB  <tspan fill="#8b949e" font-weight="400">14.56 tok/s · q4 KV · 100% needle</tspan></text>
+<text x="223" y="254" fill="#c9d1d9" font-size="12" text-anchor="end">8.9GB · Short DSpark (cool)</text>
+<rect x="235" y="238" width="429.2" height="24" rx="5" fill="#d29922"/>
+<text x="672.2" y="254" fill="#f0f6fc" font-size="12" font-weight="600">10.00 GB  <tspan fill="#8b949e" font-weight="400">34.03 tok/s · 8,477 swapins</tspan></text>
+<text x="223" y="292" fill="#c9d1d9" font-size="12" text-anchor="end">8.9GB · 4K Warmup (fp8)</text>
+<rect x="235" y="276" width="436.9" height="24" rx="5" fill="#f85149"/>
+<text x="679.9" y="292" fill="#f0f6fc" font-size="12" font-weight="600">10.18 GB  <tspan fill="#8b949e" font-weight="400">1.78 tok/s · 387,675 swapins (thrash)</tspan></text>
+</svg>

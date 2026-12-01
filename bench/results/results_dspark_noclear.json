@@ -1,0 +1,68 @@
+[
+  {
+    "name": "dlen4_trim0",
+    "trim": "0",
+    "therm": "1->1",
+    "decode_tok_s": 19.71,
+    "tpc": 2.65,
+    "peak_gb": 9.999,
+    "si": 55315,
+    "so": 55440,
+    "lvl": 9
+  },
+  {
+    "name": "dlen5_trim0",
+    "trim": "0",
+    "therm": "1->1",
+    "decode_tok_s": 13.28,
+    "tpc": 2.81,
+    "peak_gb": 10.004,
+    "si": 56866,
+    "so": 46572,
+    "lvl": 10
+  },
+  {
+    "name": "dlen6_trim0",
+    "trim": "0",
+    "therm": "1->1",
+    "decode_tok_s": 15.81,
+    "tpc": 3.13,
+    "peak_gb": 10.004,
+    "si": 15452,
+    "so": 11116,
+    "lvl": 11
+  },
+  {
+    "name": "dlen5_trim1",
+    "trim": "1",
+    "therm": "1->1",
+    "decode_tok_s": 15.4,
+    "tpc": 2.77,
+    "peak_gb": 10.004,
+    "si": 15184,
+    "so": 0,
+    "lvl": 9
+  },
+  {
+    "name": "dlen6_trim1",
+    "trim": "1",
+    "therm": "1->1",
+    "decode_tok_s": 15.91,
+    "tpc": 3.13,
+    "peak_gb": 10.004,
+    "si": 16791,
+    "so": 0,
+    "lvl": 11
+  },
+  {
+    "name": "adapt_trim1",
+    "trim": "1",
+    "therm": "1->1",
+    "decode_tok_s": 15.44,
+    "tpc": 3.13,
+    "peak_gb": 10.004,
+    "si": 18307,
+    "so": 0,
+    "lvl": 9
+  }
+]

@@ -1,0 +1,18 @@
+[
+  {
+    "label": "Rust Axum + UDS (inkling)",
+    "decode_tok_s": 27.62,
+    "ttft_s": 0.5287,
+    "tokens": 256,
+    "color": "#ea580c",
+    "note": "TTFT 0.529s · 9.80s total"
+  },
+  {
+    "label": "Python HTTP (lamq serve)",
+    "decode_tok_s": 14.0,
+    "ttft_s": 0.0024,
+    "tokens": 256,
+    "color": "#4b5563",
+    "note": "18.29s total · 0.002s empty chunk"
+  }
+]

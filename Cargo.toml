@@ -1,0 +1,35 @@
+[package]
+name = "inkling-m5"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Rust API gateway, SSE/tool-call parser, macOS M5 telemetry, and benchmark suite for Inkling 2 Mini on Apple Silicon MLX (16 GB unified memory)"
+repository = "https://github.com/sea-deep/inkling-m5-rs"
+keywords = ["mlx", "apple-silicon", "m5", "inkling", "llm-serving"]
+
+[[bin]]
+name = "inkling"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
