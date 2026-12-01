@@ -45,6 +45,26 @@ pub fn extract_text_content(content: &Value) -> String {
     }
 }
 
+fn parse_tool_args_object(raw_args: Option<&Value>) -> Value {
+    match raw_args {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(m)) => Value::Object(m.clone()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(m)
+            } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                json!({ "input": v })
+            } else {
+                json!({ "input": s })
+            }
+        }
+        Some(other) => json!({ "input": other }),
+    }
+}
+
 pub fn normalize_openai_messages(raw: &Value) -> Result<Vec<Value>, ApiError> {
     let arr = raw
         .as_array()
@@ -57,13 +77,70 @@ pub fn normalize_openai_messages(raw: &Value) -> Result<Vec<Value>, ApiError> {
         let obj = item
             .as_object()
             .ok_or_else(|| ApiError::bad_request("each message must be an object"))?;
-        let mut copy = obj.clone();
-        if let Some(c) = obj.get("content") {
-            copy.insert("content".to_string(), Value::String(extract_text_content(c)));
-        } else {
-            copy.insert("content".to_string(), Value::String(String::new()));
+        let raw_role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let role = if raw_role == "developer" { "system" } else { raw_role };
+
+        let mut norm = Map::new();
+        norm.insert("role".to_string(), Value::String(role.to_string()));
+        let content_txt = obj.get("content").map(extract_text_content).unwrap_or_default();
+        norm.insert("content".to_string(), Value::String(content_txt));
+
+        if role == "assistant" {
+            if let Some(rc) = obj
+                .get("reasoning_content")
+                .or_else(|| obj.get("reasoning"))
+                .or_else(|| obj.get("reasoning_text"))
+                .and_then(|v| v.as_str())
+            {
+                if !rc.trim().is_empty() {
+                    norm.insert("reasoning_content".to_string(), Value::String(rc.to_string()));
+                }
+            }
+            if let Some(raw_calls) = obj.get("tool_calls") {
+                if !raw_calls.is_null() {
+                    let calls_arr = raw_calls
+                        .as_array()
+                        .ok_or_else(|| ApiError::bad_request("tool_calls must be an array"))?;
+                    let mut clean_calls = Vec::with_capacity(calls_arr.len());
+                    for tc in calls_arr {
+                        let tc_obj = tc.as_object().ok_or_else(|| {
+                            ApiError::bad_request("each tool call must be an object")
+                        })?;
+                        let fn_obj = tc_obj
+                            .get("function")
+                            .and_then(|v| v.as_object())
+                            .ok_or_else(|| {
+                                ApiError::bad_request("each tool call requires a function object")
+                            })?;
+                        let name = fn_obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let args_obj = parse_tool_args_object(fn_obj.get("arguments"));
+                        clean_calls.push(json!({
+                            "id": tc_obj.get("id").cloned().unwrap_or(Value::Null),
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args_obj,
+                            }
+                        }));
+                    }
+                    if !clean_calls.is_empty() {
+                        norm.insert("tool_calls".to_string(), Value::Array(clean_calls));
+                    }
+                }
+            }
+        } else if role == "tool" {
+            if let Some(tid) = obj.get("tool_call_id") {
+                norm.insert("tool_call_id".to_string(), tid.clone());
+            }
+            if let Some(name) = obj.get("name") {
+                norm.insert("name".to_string(), name.clone());
+            }
         }
-        out.push(Value::Object(copy));
+
+        out.push(Value::Object(norm));
     }
     Ok(out)
 }
@@ -439,4 +516,35 @@ pub fn responses_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> 
         }
     }
     Ok(oai)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_developer_role_and_tool_call_argument_strings() {
+        let msgs = json!([
+            {"role": "developer", "content": "Be concise."},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": "checking cwd",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+        ]);
+        let out = normalize_openai_messages(&msgs).unwrap();
+        assert_eq!(out[0]["role"].as_str(), Some("system"));
+        assert_eq!(out[1]["reasoning_content"].as_str(), Some("checking cwd"));
+        assert!(out[1]["tool_calls"][0]["function"]["arguments"].is_object());
+        assert_eq!(
+            out[1]["tool_calls"][0]["function"]["arguments"]["command"].as_str(),
+            Some("ls")
+        );
+    }
 }

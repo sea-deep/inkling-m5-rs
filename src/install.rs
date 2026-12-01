@@ -1335,7 +1335,27 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
         }
     }
 
-    // 7. OpenCode harness setup (GUI vs TUI!)
+    // 7. Pi (~1K-token local harness) & OpenCode (GUI vs TUI) harness setup
+    if which_bin("pi").is_some() {
+        if args.dry_run {
+            st.step("DryRun", "Would update ~/.pi/agent/models.json for Pi coding agent");
+        } else {
+            let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
+        }
+    } else if !args.dry_run
+        && which_bin("npm").is_some()
+        && ask_yes_no(
+            &st,
+            "Install Pi (`@earendil-works/pi-coding-agent`, ~1K-token ultra-lean harness ideal for 16 GB local models)?",
+            true,
+            args.yes,
+        )
+    {
+        if let Some(npm) = which_bin("npm") {
+            let _ = run_cmd_status(Command::new(npm).args(["install", "-g", "@earendil-works/pi-coding-agent"]));
+            let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
+        }
+    }
     let chosen_mode = setup_opencode_harness(&st, &base_url, model_id, rec_context, &args)?;
 
     // 8. Final summary & launch intuition
@@ -1343,7 +1363,7 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
     println!("  API Endpoint : {base_url}");
     println!("  Anthropic    : http://{}:{chosen_port}/v1/messages", args.host);
     println!("  Model ID     : {model_id} ({model_repo}, kv={kv})");
-    println!("  CLI Commands : inkling serve | inkling chat | inkling bench | inkling doctor | inkling service status");
+    println!("  CLI Commands : inkling pi | inkling claude | inkling serve | inkling chat | inkling bench | inkling doctor | inkling service status");
     if service_running {
         println!("  Service      : running in background (`inkling service status` / `inkling service logs`)");
     } else {
@@ -1491,6 +1511,137 @@ pub struct ClaudeArgs {
     pub extra: Vec<String>,
 }
 
+async fn ensure_daemon_up(st: &Style, port: u16) -> Result<()> {
+    if probe_inkling_health("127.0.0.1", port).await.is_some() {
+        return Ok(());
+    }
+    let plist = launchd_plist_path();
+    if plist.exists() {
+        st.step("Starting", &format!("Bootstrapping {LAUNCHD_LABEL} for port {port}"));
+        let _ = bootstrap_launchd(st, &plist);
+        for _ in 0..45 {
+            if probe_inkling_health("127.0.0.1", port).await.is_some() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    st.err(
+        "E041",
+        &format!("No running inkling server responded on http://127.0.0.1:{port}/health"),
+        &format!("http://127.0.0.1:{port}"),
+        "The harness needs the local inkling-m5-rs API server running first.",
+        &format!("Start it in another tab with `inkling serve --port {port}` or run `inkling service start`."),
+    );
+    bail!("inkling server not running on port {port}");
+}
+
+pub fn merge_pi_models_config(
+    existing_json: Option<&str>,
+    base_url: &str,
+    model_id: &str,
+    default_context: usize,
+) -> Result<String> {
+    let mut root: Map<String, Value> = match existing_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Value>(raw)
+            .context("Existing ~/.pi/agent/models.json is not valid JSON")?
+            .as_object()
+            .cloned()
+            .context("Existing models.json root is not an object")?,
+        _ => Map::new(),
+    };
+    let providers_val = root
+        .entry("providers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !providers_val.is_object() {
+        *providers_val = Value::Object(Map::new());
+    }
+    let providers_map = providers_val.as_object_mut().expect("object checked");
+    let cost_zero = json!({ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 });
+    providers_map.insert(
+        "inkling-local".to_string(),
+        json!({
+            "baseUrl": base_url,
+            "api": "openai-completions",
+            "apiKey": "inkling-local",
+            "compat": {
+                "supportsStore": false,
+                "supportsDeveloperRole": false,
+                "supportsReasoningEffort": true,
+                "supportsUsageInStreaming": true,
+                "thinkingFormat": "reasoning_effort",
+                "maxTokensField": "max_tokens"
+            },
+            "models": [
+                {
+                    "id": model_id,
+                    "name": format!("Inkling 2 Mini M5 ({}K default)", default_context / 1024),
+                    "reasoning": true,
+                    "input": ["text"],
+                    "contextWindow": default_context,
+                    "maxTokens": 4096,
+                    "cost": cost_zero
+                },
+                {
+                    "id": format!("{model_id}-16k"),
+                    "name": "Inkling 2 Mini M5 (16K · fast/0-swap)",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "contextWindow": 16384,
+                    "maxTokens": 4096,
+                    "cost": cost_zero
+                },
+                {
+                    "id": format!("{model_id}-32k"),
+                    "name": "Inkling 2 Mini M5 (32K · balanced)",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "contextWindow": 32768,
+                    "maxTokens": 4096,
+                    "cost": cost_zero
+                },
+                {
+                    "id": format!("{model_id}-64k"),
+                    "name": "Inkling 2 Mini M5 (64K)",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "contextWindow": 65536,
+                    "maxTokens": 4096,
+                    "cost": cost_zero
+                },
+                {
+                    "id": format!("{model_id}-128k"),
+                    "name": "Inkling 2 Mini M5 (128K · experimental max)",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "contextWindow": 131072,
+                    "maxTokens": 4096,
+                    "cost": cost_zero
+                }
+            ]
+        }),
+    );
+    Ok(serde_json::to_string_pretty(&Value::Object(root))? + "\n")
+}
+
+fn ensure_pi_configured(st: &Style, base_url: &str, model_id: &str, context: usize) -> Result<PathBuf> {
+    let pi_dir = home_dir().join(".pi/agent");
+    let models_path = pi_dir.join("models.json");
+    let existing = fs::read_to_string(&models_path).ok();
+    let merged = merge_pi_models_config(existing.as_deref(), base_url, model_id, context)?;
+    fs::create_dir_all(&pi_dir)?;
+    if models_path.exists() {
+        let backup = pi_dir.join(format!("models.json.inkling-backup-{}", epoch_secs()));
+        let _ = fs::copy(&models_path, &backup);
+    }
+    let tmp = pi_dir.join(format!("models.json.tmp.{}", std::process::id()));
+    fs::write(&tmp, merged.as_bytes())?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &models_path)?;
+    st.step("Configured", &format!("Updated Pi harness config {}", models_path.display()));
+    Ok(models_path)
+}
+
 pub async fn run_claude(args: ClaudeArgs) -> Result<()> {
     let st = Style::detect();
     let Some(claude_bin) = which_bin("claude") else {
@@ -1504,29 +1655,7 @@ pub async fn run_claude(args: ClaudeArgs) -> Result<()> {
         bail!("claude binary not found");
     };
 
-    if probe_inkling_health("127.0.0.1", args.port).await.is_none() {
-        let plist = launchd_plist_path();
-        if plist.exists() {
-            st.step("Starting", &format!("Bootstrapping {LAUNCHD_LABEL} for port {}", args.port));
-            let _ = bootstrap_launchd(&st, &plist);
-            for _ in 0..45 {
-                if probe_inkling_health("127.0.0.1", args.port).await.is_some() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        }
-        if probe_inkling_health("127.0.0.1", args.port).await.is_none() {
-            st.err(
-                "E041",
-                &format!("No running inkling server responded on http://127.0.0.1:{}/health", args.port),
-                &format!("http://127.0.0.1:{}", args.port),
-                "Claude Code needs the local Anthropic /v1/messages endpoint up first.",
-                &format!("Start it in another tab with `inkling serve --port {}` or run `inkling service start`.", args.port),
-            );
-            bail!("inkling server not running on port {}", args.port);
-        }
-    }
+    ensure_daemon_up(&st, args.port).await?;
 
     let base_url = format!("http://127.0.0.1:{}", args.port);
     let mut cmd = Command::new(&claude_bin);
@@ -1550,6 +1679,74 @@ pub async fn run_claude(args: ClaudeArgs) -> Result<()> {
         ]);
     if !args.full_tools {
         cmd.args(["--tools", "Bash,Read,Edit,Write,Glob,Grep"]);
+    }
+    if let Some(ref d) = args.dir {
+        cmd.current_dir(d);
+    }
+    cmd.args(&args.extra);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let status = cmd.status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct PiArgs {
+    /// Local API server port
+    #[arg(long, default_value_t = 8080)]
+    pub port: u16,
+    /// Model ID preset (inkling-2-mini, inkling-2-mini-16k, -32k, -64k, -128k)
+    #[arg(long, default_value = "inkling-2-mini")]
+    pub model_id: String,
+    /// Thinking level (off, minimal, low, medium, high)
+    #[arg(long, default_value = "low")]
+    pub thinking: String,
+    /// Keep global skills/extensions/context files (default strips them for ~1K-token fast local turns)
+    #[arg(long)]
+    pub full: bool,
+    /// Working directory to launch Pi in
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Extra positional arguments forwarded directly to `pi`
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub extra: Vec<String>,
+}
+
+pub async fn run_pi(args: PiArgs) -> Result<()> {
+    let st = Style::detect();
+    let Some(pi_bin) = which_bin("pi") else {
+        st.err(
+            "E042",
+            "`pi` CLI (@earendil-works/pi-coding-agent) was not found in PATH",
+            "which pi",
+            "Pi uses a ~1K-token minimal harness ideal for local 16 GB models.",
+            "Install globally via: `npm install -g @earendil-works/pi-coding-agent`",
+        );
+        bail!("pi binary not found");
+    };
+
+    ensure_daemon_up(&st, args.port).await?;
+    let base_url = format!("http://127.0.0.1:{}/v1", args.port);
+    let _ = ensure_pi_configured(&st, &base_url, "inkling-2-mini", 65536)?;
+
+    let mut cmd = Command::new(&pi_bin);
+    cmd.args([
+        "--provider",
+        "inkling-local",
+        "--model",
+        &format!("{}:{}", args.model_id, args.thinking),
+    ]);
+    if !args.full {
+        cmd.args([
+            "--no-skills",
+            "--no-extensions",
+            "--no-prompt-templates",
+            "--no-context-files",
+        ]);
     }
     if let Some(ref d) = args.dir {
         cmd.current_dir(d);

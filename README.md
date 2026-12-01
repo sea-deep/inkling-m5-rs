@@ -237,10 +237,13 @@ inkling doctor
 # 3. Start OpenAI (/v1/chat/completions, /v1/responses) + Anthropic (/v1/messages) API
 inkling serve --port 8080 --context 64k --kv q4 --prefill-step 256 --dspark-draft-len 4 --reasoning-effort low
 
-# 4. Launch Claude Code directly against your local M5 Anthropic API
+# 4. Launch Pi (~1K-token harness built for small/local models)
+inkling pi --dir ~/code/my-project
+
+# 5. Launch Claude Code directly against your local M5 Anthropic API
 inkling claude --dir ~/code/my-project
 
-# 5. Interactive terminal REPL
+# 6. Interactive terminal REPL (automatically reuses running daemon to avoid double RAM)
 inkling chat
 
 # 6. Reproducible API + coding/logic eval benchmark

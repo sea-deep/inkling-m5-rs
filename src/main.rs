@@ -63,14 +63,16 @@ enum Cmd {
         #[arg(long)]
         no_warmup: bool,
     },
-    /// Interactive streaming terminal chat REPL
+    /// Interactive streaming terminal chat REPL (reuses running daemon if healthy)
     Chat {
         #[arg(long, default_value = "65536", value_parser = install::parse_context_spec)]
         context: usize,
         #[arg(long, default_value_t = 2048)]
         max_tokens: usize,
-        #[arg(long, default_value = "medium")]
+        #[arg(long, default_value = "low")]
         reasoning_effort: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
     },
     /// Benchmark a running OpenAI-compatible localhost server or spawn one automatically
     Bench {
@@ -92,6 +94,8 @@ enum Cmd {
     },
     /// Launch Claude Code wired cleanly to the local Inkling M5 Anthropic API
     Claude(install::ClaudeArgs),
+    /// Launch Pi (`@earendil-works/pi-coding-agent`), the ultra-lean ~1K-token harness ideal for local models
+    Pi(install::PiArgs),
 }
 
 #[tokio::main]
@@ -132,6 +136,7 @@ async fn main() -> Result<()> {
         Cmd::Install(args) => install::run_install(args).await,
         Cmd::Service { cmd } => install::run_service(cmd).await,
         Cmd::Claude(args) => install::run_claude(args).await,
+        Cmd::Pi(args) => install::run_pi(args).await,
         Cmd::Serve {
             host,
             port,
@@ -194,7 +199,20 @@ async fn main() -> Result<()> {
             context,
             max_tokens,
             reasoning_effort,
+            port,
         } => {
+            let url = format!("http://127.0.0.1:{port}");
+            if let Ok(resp) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()?
+                .get(format!("{url}/health"))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    return chat::run_http_chat_repl(&url, reasoning_effort, max_tokens).await;
+                }
+            }
             let model_dir = hf::resolve_cached_snapshot(&cli.model)?;
             let drafter_file = hf::resolve_cached_drafter(&cli.drafter_repo, &cli.drafter_file)?;
             let cfg = worker::WorkerConfig {
