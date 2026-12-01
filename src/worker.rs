@@ -1,4 +1,5 @@
 use crate::parser::SpecialTokenIds;
+use crate::telemetry::take_snapshot;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,10 +7,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -45,7 +47,12 @@ pub enum WorkerEvent {
         prompt_tokens: usize,
         cached_tokens: usize,
         #[allow(dead_code)]
+        trimmed_turns: usize,
+        #[allow(dead_code)]
         prompt_s: f64,
+    },
+    Tokenized {
+        input_tokens: usize,
     },
     Tokens(Vec<(i64, String)>),
     Done {
@@ -83,6 +90,13 @@ pub struct WorkerRequest {
     pub top_p: f64,
     pub top_k: usize,
     pub cache_prompt: bool,
+    pub strict_context: bool,
+}
+
+pub struct WorkerStream {
+    pub rid: String,
+    pub rx: mpsc::UnboundedReceiver<WorkerEvent>,
+    pub _permit: OwnedSemaphorePermit,
 }
 
 pub struct WorkerClient {
@@ -91,6 +105,8 @@ pub struct WorkerClient {
     writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
     pending: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<WorkerEvent>>>>,
     child: Mutex<Option<Child>>,
+    max_batch: usize,
+    admission: Arc<Semaphore>,
 }
 
 impl WorkerClient {
@@ -187,7 +203,13 @@ impl WorkerClient {
                             as usize,
                         cached_tokens: val.get("cached_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
                             as usize,
+                        trimmed_turns: val.get("trimmed_turns").and_then(|v| v.as_u64()).unwrap_or(0)
+                            as usize,
                         prompt_s: val.get("prompt_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    }),
+                    "tokenized" => Some(WorkerEvent::Tokenized {
+                        input_tokens: val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                            as usize,
                     }),
                     "tokens" => {
                         let mut toks = Vec::new();
@@ -233,7 +255,12 @@ impl WorkerClient {
                     _ => None,
                 };
                 if let Some(ev) = parsed {
-                    let is_terminal = matches!(ev, WorkerEvent::Done { .. } | WorkerEvent::Error { .. });
+                    let is_terminal = matches!(
+                        ev,
+                        WorkerEvent::Done { .. }
+                            | WorkerEvent::Error { .. }
+                            | WorkerEvent::Tokenized { .. }
+                    );
                     let mut map = pending_reader.lock().await;
                     if let Some(tx) = map.get(rid) {
                         let _ = tx.send(ev);
@@ -245,19 +272,34 @@ impl WorkerClient {
             }
         });
 
+        let max_batch = cfg.max_batch.max(1);
         Ok(Arc::new(Self {
             ready,
             socket_path: sock,
             writer: Arc::new(Mutex::new(write_half)),
             pending,
             child: Mutex::new(Some(child)),
+            max_batch,
+            admission: Arc::new(Semaphore::new(max_batch)),
         }))
     }
 
-    pub async fn submit(
-        &self,
-        mut req: WorkerRequest,
-    ) -> Result<(String, mpsc::UnboundedReceiver<WorkerEvent>)> {
+    pub async fn submit(&self, mut req: WorkerRequest) -> Result<WorkerStream> {
+        let snap = take_snapshot();
+        // Serialize GPU scheduling to 1 active job under memory pressure or critical thermal load
+        let needed = if snap.memory_pressure > 0
+            || snap.memorystatus_level <= 12
+            || snap.thermal_code >= 3
+        {
+            self.max_batch as u32
+        } else {
+            1
+        };
+        let permit = Arc::clone(&self.admission)
+            .acquire_many_owned(needed)
+            .await
+            .context("Worker admission gate closed")?;
+
         if req.id.is_empty() {
             req.id = Uuid::new_v4().simple().to_string();
         }
@@ -271,7 +313,46 @@ impl WorkerClient {
             self.pending.lock().await.remove(&rid);
             return Err(e.into());
         }
-        Ok((rid, rx))
+        Ok(WorkerStream {
+            rid,
+            rx,
+            _permit: permit,
+        })
+    }
+
+    pub async fn count_tokens(
+        &self,
+        messages: Vec<Value>,
+        tools: Option<Vec<Value>>,
+        reasoning_effort: Option<String>,
+    ) -> Result<usize> {
+        let rid = Uuid::new_v4().simple().to_string();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.pending.lock().await.insert(rid.clone(), tx);
+
+        let payload = serde_json::json!({
+            "id": rid,
+            "event": "tokenize",
+            "messages": messages,
+            "tools": tools,
+            "reasoning_effort": reasoning_effort,
+        });
+        let line = format!("{}\n", serde_json::to_string(&payload)?);
+        {
+            let mut w = self.writer.lock().await;
+            if let Err(e) = w.write_all(line.as_bytes()).await {
+                self.pending.lock().await.remove(&rid);
+                return Err(e.into());
+            }
+        }
+        match tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await {
+            Ok(Some(WorkerEvent::Tokenized { input_tokens })) => Ok(input_tokens),
+            Ok(Some(WorkerEvent::Error { message, .. })) => bail!("{message}"),
+            _ => {
+                self.pending.lock().await.remove(&rid);
+                bail!("tokenize timed out")
+            }
+        }
     }
 
     pub async fn cancel(&self, rid: &str) {

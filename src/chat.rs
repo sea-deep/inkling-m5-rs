@@ -187,18 +187,21 @@ pub async fn run_chat_repl(
             top_p: 1.0,
             top_k: 0,
             cache_prompt: true,
+            strict_context: false,
         };
 
         let t0 = Instant::now();
         let mut first_tok: Option<f64> = None;
-        let (_rid, mut rx) = worker.submit(req).await?;
+        let ws = worker.submit(req).await?;
+        let mut rx = ws.rx;
+        let _permit = ws._permit;
         let mut parser = OutputParser::new(worker.ready.special_ids.clone(), HashSet::new());
         let mut assistant_text = String::new();
         let mut in_think = false;
 
         while let Some(ev) = rx.recv().await {
             match ev {
-                WorkerEvent::Meta { .. } => {}
+                WorkerEvent::Meta { .. } | WorkerEvent::Tokenized { .. } => {}
                 WorkerEvent::Tokens(pairs) => {
                     for (tid, piece) in pairs {
                         if first_tok.is_none() {

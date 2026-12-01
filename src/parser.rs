@@ -113,7 +113,7 @@ impl OutputParser {
     }
 
     fn finish_tool(&mut self, out: &mut Vec<ParseEvent>) {
-        let Ok(val) = serde_json::from_str::<Value>(self.tool_buf.trim()) else {
+        let Some(val) = repair_tool_json(&self.tool_buf) else {
             return;
         };
         let Some(obj) = val.as_object() else {
@@ -249,6 +249,141 @@ impl OutputParser {
     }
 }
 
+/// Strip markdown fences, trailing commas, and balance truncated JSON braces emitted by small models.
+pub fn repair_tool_json(raw: &str) -> Option<Value> {
+    let mut s = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(s) {
+        return Some(v);
+    }
+    if let Some(after_open) = s.strip_prefix("```") {
+        let body = after_open
+            .find('\n')
+            .map(|n| &after_open[n + 1..])
+            .unwrap_or(after_open);
+        s = body.strip_suffix("```").unwrap_or(body).trim();
+        if let Ok(v) = serde_json::from_str::<Value>(s) {
+            return Some(v);
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut cleaned = String::with_capacity(s.len() + 8);
+    let mut in_str = false;
+    let mut escape = false;
+    let mut stack: Vec<char> = Vec::new();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let ch = s[idx..].chars().next()?;
+        let ch_len = ch.len_utf8();
+        if in_str {
+            cleaned.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            idx += ch_len;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                cleaned.push(ch);
+            }
+            '{' => {
+                stack.push('}');
+                cleaned.push(ch);
+            }
+            '[' => {
+                stack.push(']');
+                cleaned.push(ch);
+            }
+            '}' | ']' => {
+                if stack.last() == Some(&ch) {
+                    stack.pop();
+                }
+                cleaned.push(ch);
+            }
+            ',' => {
+                let rest = s[idx + ch_len..].trim_start();
+                if !rest.is_empty() && !rest.starts_with('}') && !rest.starts_with(']') {
+                    cleaned.push(ch);
+                }
+            }
+            _ => cleaned.push(ch),
+        }
+        idx += ch_len;
+    }
+    if in_str {
+        return None;
+    }
+    while let Some(close) = stack.pop() {
+        cleaned.push(close);
+    }
+    serde_json::from_str::<Value>(cleaned.trim()).ok()
+}
+
+/// Rolling tail detector for consecutive identical multi-character repetition loops during decoding.
+pub struct RepeatLoopGuard {
+    tail: String,
+    pub tripped: bool,
+}
+
+impl RepeatLoopGuard {
+    const MAX_TAIL_BYTES: usize = 900;
+    const MIN_UNIT_BYTES: usize = 24;
+    const MAX_UNIT_BYTES: usize = 128;
+    const MIN_REPS: usize = 6;
+
+    pub fn new() -> Self {
+        Self {
+            tail: String::new(),
+            tripped: false,
+        }
+    }
+
+    pub fn push(&mut self, piece: &str) -> bool {
+        if self.tripped || piece.is_empty() {
+            return self.tripped;
+        }
+        self.tail.push_str(piece);
+        if self.tail.len() > Self::MAX_TAIL_BYTES {
+            let mut drop_n = self.tail.len() - Self::MAX_TAIL_BYTES;
+            while drop_n < self.tail.len() && !self.tail.is_char_boundary(drop_n) {
+                drop_n += 1;
+            }
+            self.tail.drain(..drop_n);
+        }
+        let len = self.tail.len();
+        let max_p = (len / Self::MIN_REPS).min(Self::MAX_UNIT_BYTES);
+        for p in Self::MIN_UNIT_BYTES..=max_p {
+            let start = len - p;
+            if !self.tail.is_char_boundary(start) {
+                continue;
+            }
+            let unit = &self.tail[start..];
+            if unit.trim().len() < 12 {
+                continue;
+            }
+            let mut all_match = true;
+            for k in 1..Self::MIN_REPS {
+                let s_idx = len - (k + 1) * p;
+                let e_idx = len - k * p;
+                if !self.tail.is_char_boundary(s_idx) || &self.tail[s_idx..e_idx] != unit {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                self.tripped = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +437,39 @@ mod tests {
             _ => panic!("expected tool event"),
         }
         assert_eq!(p.finish_reason, "tool_calls");
+    }
+
+    #[test]
+    fn repairs_trailing_commas_and_unclosed_tool_json() {
+        let ids = test_ids();
+        let mut names = HashSet::new();
+        names.insert("edit".to_string());
+        let mut p = OutputParser::new(ids.clone(), names);
+        p.feed(ids.model, "");
+        p.feed(12, "edit");
+        p.feed(ids.tool_json, "");
+        p.feed(13, "```json\n{\"path\":\"src/lib.rs\",\"line\":42,\n```");
+        let evs = p.feed(ids.end, "");
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            ParseEvent::Tool(_, name, args) => {
+                assert_eq!(name, "edit");
+                assert_eq!(args, r#"{"line":42,"path":"src/lib.rs"}"#);
+            }
+            _ => panic!("expected repaired tool call"),
+        }
+        assert!(repair_tool_json(r#"{"nested":{"a":1,"b":[2,3,]"#).is_some());
+    }
+
+    #[test]
+    fn repeat_loop_guard_trips_on_degenerate_repetition() {
+        let mut guard = RepeatLoopGuard::new();
+        assert!(!guard.push("Normal sentence one. Normal sentence two. "));
+        let phrase = "Let me check that line again. ";
+        for _ in 0..5 {
+            assert!(!guard.push(phrase));
+        }
+        assert!(guard.push(phrase));
+        assert!(guard.tripped);
     }
 }

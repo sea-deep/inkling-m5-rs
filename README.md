@@ -176,7 +176,7 @@ Under 30+ minutes of cumulative heat soak with macOS `NSProcessInfo.thermalState
 
 ---
 
-## Seven Engineering Insights Discovered Building This Stack
+## Eight Engineering Insights Discovered Building This Stack
 
 1. **OSX `pmset -g therm` Is Silent on M5; Read `NSProcessInfo.thermalState` via Cached ObjC FFI + Mach `host_statistics64`.**
    On Apple Silicon M5 (`macOS 27.2.1`), `pmset -g therm` reports `"No thermal warning level has been recorded"` even while clocks actively throttle under sustained load. [`src/telemetry.rs`](src/telemetry.rs) resolves `NSProcessInfo` + `sel_registerName("thermalState")` once in a `OnceLock` and calls `host_statistics64(mach_host_self(), HOST_VM_INFO64, ...)` alongside `sysctl`, eliminating subprocess `vm_stat` spawns and repeated `dlopen` lookups on `/health`.
@@ -191,7 +191,11 @@ Under 30+ minutes of cumulative heat soak with macOS `NSProcessInfo.thermalState
 6. **`512` Prefill Quantum > Auto (`-1`) on 16 GB.**
    Pinning `--prefill-step 512` (or `256` at 16K) keeps Metal intermediate tensors inside remaining RAM headroom instead of pushing pageouts onto NVMe swap.
 7. **Think-Budget Calibration, Early Usage Metadata & Clean `SIGTERM` Worker Teardown.**
-   Inkling 2 Mini is trained as a looped reasoning model; unbounded thinking can consume small `max_tokens` budgets (`32–128`) before emitting final text or `tool_calls`. [`worker/inkling_worker.py`](worker/inkling_worker.py) maps `EFFORT_THINKING_CAPS` directly into `ContinuousBatchScheduler` (`none=0`, `minimal=128`, `low=384`, `medium=960`, `high=2048`) plus explicit `--max-thinking-tokens` / per-request `max_thinking_tokens`, emits exact `prompt_tokens` and `cached_tokens` via `WorkerEvent::Meta` before token streaming, supports UTF-8-safe `stop`/`stop_sequences` and `tool_choice` (`"none"` / named function filtering), bounds UDS handlers via `ThreadPoolExecutor(max_workers=8)`, and pairs Rust `SIGINT`+`SIGTERM` handling with a parent-PID watchdog so stopping a service releases the `6.6 GB` GPU worker in under 1 second.
+   Inkling 2 Mini is trained as a looped reasoning model; unbounded thinking can consume small `max_tokens` budgets (`32–128`) before emitting final text or `tool_calls`. [`worker/inkling_worker.py`](worker/inkling_worker.py) maps `EFFORT_THINKING_CAPS` directly into `ContinuousBatchScheduler` (`none=0`, `minimal=128`, `low=384`, `medium=960`, `high=2048`, `xhigh=3072`, `max=4096`) with automatic answer-headroom reservation, emits exact `prompt_tokens` and `cached_tokens` via `WorkerEvent::Meta` (including on Anthropic SSE `message_start`), exposes CPU-only HF tokenization on `/v1/messages/count_tokens`, and pairs Rust `SIGINT`+`SIGTERM` handling with a parent-PID watchdog so stopping a service releases the `6.6 GB` GPU worker in under 1 second.
+8. **Tiny-Model Reliability Guardrails: Prefix-Safe Auto-Fit, Tool JSON Repair, Near-Greedy DSpark & Loop Breakers.**
+   - **Prefix-Safe Context Overflow Fitting:** Drops oldest non-system exchange groups atomically (keeping leading `system` prompts untouched for `PagedInklingPool` KV reuse) instead of breaking client compaction on `16K` tiers (opt out via `"strict_context": true`).
+   - **Tool & Structured Output Hygiene:** Sorts declared tools deterministically for KV cache stability, injects tail-only `response_format` (`json_object` / `json_schema`) and `tool_choice: "required"` directives, repairs minor trailing commas / unclosed braces / fenced JSON in [`src/parser.rs`](src/parser.rs), and snaps near-greedy tool/JSON temperatures (`<= 0.25`) to `0.0` so DSpark 4-bit speculative verification stays enabled.
+   - **Telemetry Admission Gate & Loop Guards:** Serializes GPU admission under active macOS memory pressure or critical thermal load via [`src/worker.rs`](src/worker.rs), breaks 3-repeat / alternating `A-B-A-B` tool streaks in [`src/api_types.rs`](src/api_types.rs), and cancels degenerate intra-generation repetition loops early with `RepeatLoopGuard`.
 
 ---
 

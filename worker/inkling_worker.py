@@ -17,12 +17,14 @@ from typing import Any
 
 import mlx.core as mx
 
-EFFORT_THINKING_CAPS: dict[str, int | None] = {
+EFFORT_THINKING_CAPS: dict[str, int] = {
     "none": 0,
     "minimal": 128,
     "low": 384,
     "medium": 960,
     "high": 2048,
+    "xhigh": 3072,
+    "max": 4096,
 }
 
 SPECIAL_NAMES = {
@@ -58,6 +60,106 @@ def _flush_safe(hf_tok: Any, pending: list[int]) -> str:
     txt = hf_tok.decode(pending, skip_special_tokens=False, clean_up_tokenization_spaces=False).replace("\ufffd", "")
     pending.clear()
     return txt
+
+
+def _parse_effort(raw_effort: Any) -> tuple[str | float, int | None]:
+    s = str(raw_effort or "medium").strip().lower()
+    if s in EFFORT_THINKING_CAPS:
+        return s, EFFORT_THINKING_CAPS[s]
+    try:
+        v = min(0.99, max(0.0, float(s)))
+        cap = 0 if v <= 0.0 else int(128 + v * 2944)
+        return v, cap
+    except ValueError:
+        return s, 960
+
+
+def _tokenize_messages(tok: Any, messages: list[dict[str, Any]], tools: Any, effort_val: str | float) -> list[int]:
+    kw: dict[str, Any] = {
+        "tokenize": True,
+        "add_generation_prompt": True,
+        "reasoning_effort": effort_val,
+    }
+    if tools:
+        kw["tools"] = tools
+    enc = tok.apply_chat_template(messages, **kw)
+    if isinstance(enc, dict) or hasattr(enc, "input_ids"):
+        enc = enc["input_ids"]
+    return [int(x) for x in enc]
+
+
+def _group_non_system_turns(tail: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    groups: list[list[dict[str, Any]]] = []
+    i = 0
+    n = len(tail)
+    while i < n:
+        grp = [tail[i]]
+        if tail[i].get("role") == "assistant" and tail[i].get("tool_calls"):
+            i += 1
+            while i < n and tail[i].get("role") == "tool":
+                grp.append(tail[i])
+                i += 1
+        else:
+            i += 1
+        groups.append(grp)
+    return groups
+
+
+def _fit_messages_to_context(
+    tok: Any,
+    messages: list[dict[str, Any]],
+    tools: Any,
+    effort_val: str | float,
+    eff_ctx: int,
+) -> tuple[list[int], int]:
+    """Drop oldest non-system history groups while keeping leading system prefix intact."""
+    prompt_ids = _tokenize_messages(tok, messages, tools, effort_val)
+    if len(prompt_ids) < eff_ctx:
+        return prompt_ids, 0
+
+    sys_end = 0
+    while sys_end < len(messages) and messages[sys_end].get("role") == "system":
+        sys_end += 1
+    sys_prefix = messages[:sys_end]
+    groups = _group_non_system_turns(messages[sys_end:])
+    if len(groups) <= 1:
+        return prompt_ids, 0
+
+    reserve = min(256, max(16, eff_ctx // 16))
+    target = max(1, eff_ctx - reserve)
+
+    lo, hi = 1, len(groups) - 1
+    best_drop = None
+    best_ids: list[int] | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand_msgs = sys_prefix + [m for g in groups[mid:] for m in g]
+        cand_ids = _tokenize_messages(tok, cand_msgs, tools, effort_val)
+        if len(cand_ids) < target:
+            best_drop = mid
+            best_ids = cand_ids
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    if best_ids is not None and best_drop is not None:
+        return best_ids, best_drop
+
+    min_msgs = sys_prefix + groups[-1]
+    min_ids = _tokenize_messages(tok, min_msgs, tools, effort_val)
+    return min_ids, len(groups) - 1
+
+
+def _handle_tokenize(tok: Any, send_msg: Any, msg: dict[str, Any], default_effort: str) -> None:
+    rid = str(msg.get("id") or "")
+    try:
+        messages = msg.get("messages") or []
+        tools = msg.get("tools") or None
+        effort_val, _ = _parse_effort(msg.get("reasoning_effort") or default_effort)
+        prompt_ids = _tokenize_messages(tok, messages, tools, effort_val)
+        send_msg({"id": rid, "event": "tokenized", "input_tokens": len(prompt_ids)})
+    except Exception as exc:
+        send_msg({"id": rid, "event": "error", "status": 400, "message": f"chat template error: {exc}"})
 
 
 def main() -> int:
@@ -225,26 +327,20 @@ def main() -> int:
         try:
             messages = req.get("messages") or []
             tools = req.get("tools") or None
-            effort = str(req.get("reasoning_effort") or args.reasoning_effort).strip().lower()
-            kw: dict[str, Any] = {
-                "tokenize": True,
-                "add_generation_prompt": True,
-                "reasoning_effort": effort,
-            }
-            if tools:
-                kw["tools"] = tools
+            effort_val, effort_cap = _parse_effort(req.get("reasoning_effort") or args.reasoning_effort)
+            eff_ctx = min(args.context, int(req.get("context_limit") or args.context))
+            trimmed_turns = 0
             try:
-                enc = tok.apply_chat_template(messages, **kw)
+                if req.get("strict_context"):
+                    prompt_ids = _tokenize_messages(tok, messages, tools, effort_val)
+                else:
+                    prompt_ids, trimmed_turns = _fit_messages_to_context(tok, messages, tools, effort_val, eff_ctx)
             except Exception as tmpl_exc:
                 send_msg({"id": rid, "event": "error", "status": 400, "message": f"chat template error: {tmpl_exc}"})
                 return
-            if isinstance(enc, dict) or hasattr(enc, "input_ids"):
-                enc = enc["input_ids"]
-            prompt_ids = [int(x) for x in enc]
             if not prompt_ids:
                 send_msg({"id": rid, "event": "error", "status": 400, "message": "empty prompt"})
                 return
-            eff_ctx = min(args.context, int(req.get("context_limit") or args.context))
             if len(prompt_ids) >= eff_ctx:
                 send_msg({
                     "id": rid,
@@ -254,18 +350,26 @@ def main() -> int:
                 })
                 return
             req_max = int(req.get("max_tokens") or 2048)
+            avail_max = max(1, min(req_max, eff_ctx - len(prompt_ids)))
             explicit_mtt = req.get("max_thinking_tokens")
             if explicit_mtt is not None:
                 mtt = max(0, int(explicit_mtt))
-            elif effort == "none":
+            elif effort_val == "none" or effort_cap == 0:
                 mtt = 0
             elif args.max_thinking_tokens is not None:
                 mtt = max(0, int(args.max_thinking_tokens))
             else:
-                mtt = EFFORT_THINKING_CAPS.get(effort, 960)
+                mtt = effort_cap
+            # Always reserve headroom for the final answer / tool call unless caller forced an explicit cap
+            if explicit_mtt is None and mtt is not None and mtt > 0:
+                if avail_max <= 48:
+                    mtt = 0
+                else:
+                    reserve = max(48, (avail_max * 35) // 100)
+                    mtt = min(mtt, max(16, avail_max - reserve))
             job = {
                 "ids": prompt_ids,
-                "max_tokens": min(req_max, eff_ctx - len(prompt_ids)),
+                "max_tokens": avail_max,
                 "temp": float(req.get("temperature") or 0.0),
                 "top_p": float(req.get("top_p") if req.get("top_p") is not None else 1.0),
                 "top_k": min(int(req.get("top_k") or 0), vocab_order_size),
@@ -294,6 +398,7 @@ def main() -> int:
                         "event": "meta",
                         "prompt_tokens": len(prompt_ids),
                         "cached_tokens": reused,
+                        "trimmed_turns": trimmed_turns,
                         "prompt_s": round(prompt_s, 4),
                     })
                 elif kind == "tok":
@@ -352,10 +457,13 @@ def main() -> int:
                 if not line.strip():
                     continue
                 msg = json.loads(line.decode("utf-8"))
-                if msg.get("event") == "cancel":
+                ev_name = msg.get("event")
+                if ev_name == "cancel":
                     ev = active_cancels.get(str(msg.get("id")))
                     if ev is not None:
                         ev.set()
+                elif ev_name == "tokenize":
+                    req_pool.submit(_handle_tokenize, tok, send_msg, msg, args.reasoning_effort)
                 else:
                     req_pool.submit(handle_request, msg)
     finally:

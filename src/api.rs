@@ -1,8 +1,11 @@
 use crate::api_types::{
-    ApiError, anthropic_to_openai, apply_repetition_guard, extract_tool_names,
-    filter_tools_by_choice, normalize_openai_messages, parse_stop_sequences, responses_to_openai,
+    ApiError, anthropic_to_openai, apply_repetition_guard, apply_structured_constraints,
+    calibrate_temperature, extract_tool_names, filter_tools_by_choice, normalize_openai_messages,
+    parse_stop_sequences, responses_to_openai, strip_json_fences,
 };
-use crate::parser::{OutputParser, ParseEvent, ParsedToolCall, ParsedToolFunction};
+use crate::parser::{
+    OutputParser, ParseEvent, ParsedToolCall, ParsedToolFunction, RepeatLoopGuard,
+};
 use crate::telemetry::take_snapshot;
 use crate::worker::{WorkerClient, WorkerEvent, WorkerRequest};
 use axum::extract::State;
@@ -122,6 +125,7 @@ struct PreparedJob {
     req: WorkerRequest,
     tool_names: HashSet<String>,
     stops: Vec<String>,
+    json_mode: bool,
     stream: bool,
     include_usage: bool,
 }
@@ -136,6 +140,7 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
     }
     let raw_tools = oai.get("tools").and_then(|v| v.as_array()).cloned();
     let tools = filter_tools_by_choice(raw_tools, oai.get("tool_choice"));
+    let json_mode = apply_structured_constraints(oai, &mut messages, tools.as_deref());
     let tool_names = extract_tool_names(tools.as_deref());
     let stops = parse_stop_sequences(oai);
 
@@ -151,16 +156,21 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
         .and_then(|v| v.as_u64())
         .unwrap_or(4096) as usize;
 
-    let temp = oai
+    let raw_temp = oai
         .get("temperature")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
+    let temp = calibrate_temperature(raw_temp, tools.is_some() || json_mode);
     let top_p = oai.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0);
     let top_k = oai.get("top_k").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let cache_prompt = oai
         .get("cache_prompt")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let strict_context = oai
+        .get("strict_context")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let stream = oai.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = oai
         .get("stream_options")
@@ -186,9 +196,11 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
             top_p,
             top_k,
             cache_prompt,
+            strict_context,
         },
         tool_names,
         stops,
+        json_mode,
         stream,
         include_usage,
     })
@@ -279,14 +291,19 @@ async fn collect_worker_output(
     req: WorkerRequest,
     tool_names: HashSet<String>,
     stops: Vec<String>,
+    json_mode: bool,
 ) -> Result<CollectedOutput, ApiError> {
-    let (rid, mut rx) = worker.submit(req).await.map_err(|e| ApiError {
+    let ws = worker.submit(req).await.map_err(|e| ApiError {
         status: 500,
         message: e.to_string(),
         etype: "server_error".to_string(),
     })?;
+    let rid = ws.rid;
+    let mut rx = ws.rx;
+    let _permit = ws._permit;
     let mut parser = OutputParser::new(worker.ready.special_ids.clone(), tool_names);
     let mut stop_matcher = StopMatcher::new(stops);
+    let mut loop_guard = RepeatLoopGuard::new();
     let mut reasoning = String::new();
     let mut content = String::new();
     let mut tool_calls = Vec::new();
@@ -305,13 +322,22 @@ async fn collect_worker_output(
                 prompt_tokens = pt;
                 cached_tokens = cached;
             }
+            WorkerEvent::Tokenized { .. } => {}
             WorkerEvent::Tokens(pairs) => {
                 for (tid, piece) in pairs {
                     completion_tokens += 1;
                     for pe in parser.feed(tid, &piece) {
                         match pe {
-                            ParseEvent::Reasoning(s) => reasoning.push_str(&s),
+                            ParseEvent::Reasoning(s) => {
+                                if loop_guard.push(&s) {
+                                    break;
+                                }
+                                reasoning.push_str(&s);
+                            }
                             ParseEvent::Content(s) => {
+                                if loop_guard.push(&s) {
+                                    break;
+                                }
                                 let safe = stop_matcher.push(&s);
                                 content.push_str(&safe);
                                 if stop_matcher.triggered {
@@ -323,12 +349,15 @@ async fn collect_worker_output(
                             }
                         }
                     }
-                    if parser.done || stop_matcher.triggered {
+                    if parser.done || stop_matcher.triggered || loop_guard.tripped {
                         worker.cancel(&rid).await;
                         if parser.finish_reason == "tool_calls" {
                             finish = "tool_calls".to_string();
                         }
                         content.push_str(&stop_matcher.flush());
+                        if json_mode {
+                            content = strip_json_fences(&content);
+                        }
                         return Ok(CollectedOutput {
                             reasoning,
                             content,
@@ -368,6 +397,9 @@ async fn collect_worker_output(
         }
     }
     content.push_str(&stop_matcher.flush());
+    if json_mode {
+        content = strip_json_fences(&content);
+    }
     Ok(CollectedOutput {
         reasoning,
         content,
@@ -397,7 +429,15 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
     let model_id = st.model_id.clone();
 
     if !job.stream {
-        let out = match collect_worker_output(&st.worker, job.req, job.tool_names, job.stops).await {
+        let out = match collect_worker_output(
+            &st.worker,
+            job.req,
+            job.tool_names,
+            job.stops,
+            job.json_mode,
+        )
+        .await
+        {
             Ok(o) => o,
             Err(e) => return err_resp(e),
         };
@@ -452,7 +492,7 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
         .into_response();
     }
 
-    let (rid, mut rx) = match st.worker.submit(job.req).await {
+    let ws = match st.worker.submit(job.req).await {
         Ok(r) => r,
         Err(e) => {
             return err_resp(ApiError {
@@ -462,8 +502,12 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
             });
         }
     };
+    let rid = ws.rid;
+    let mut rx = ws.rx;
+    let permit = ws._permit;
     let mut parser = OutputParser::new(st.worker.ready.special_ids.clone(), job.tool_names);
     let mut stop_matcher = StopMatcher::new(job.stops);
+    let mut loop_guard = RepeatLoopGuard::new();
     let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let worker_ref = Arc::clone(&st.worker);
     let cmpl_id = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..24]);
@@ -471,6 +515,7 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
     let include_usage = job.include_usage;
 
     tokio::spawn(async move {
+        let _permit = permit;
         let mut sent_role = false;
         let mut tool_idx = 0usize;
         let mut prompt_tokens = 0usize;
@@ -492,6 +537,7 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
                     prompt_tokens = pt;
                     cached_tokens = cached;
                 }
+                WorkerEvent::Tokenized { .. } => {}
                 WorkerEvent::Tokens(pairs) => {
                     for (tid, piece) in pairs {
                         completion_tokens += 1;
@@ -499,16 +545,24 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
                             let mut delta = Map::new();
                             let has_payload = match pe {
                                 ParseEvent::Reasoning(s) => {
-                                    delta.insert("reasoning_content".into(), Value::String(s));
-                                    true
-                                }
-                                ParseEvent::Content(s) => {
-                                    let safe = stop_matcher.push(&s);
-                                    if safe.is_empty() {
+                                    if loop_guard.push(&s) {
                                         false
                                     } else {
-                                        delta.insert("content".into(), Value::String(safe));
+                                        delta.insert("reasoning_content".into(), Value::String(s));
                                         true
+                                    }
+                                }
+                                ParseEvent::Content(s) => {
+                                    if loop_guard.push(&s) {
+                                        false
+                                    } else {
+                                        let safe = stop_matcher.push(&s);
+                                        if safe.is_empty() {
+                                            false
+                                        } else {
+                                            delta.insert("content".into(), Value::String(safe));
+                                            true
+                                        }
                                     }
                                 }
                                 ParseEvent::Tool(id, name, args) => {
@@ -540,7 +594,7 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
                                 let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
                             }
                         }
-                        if parser.done || stop_matcher.triggered {
+                        if parser.done || stop_matcher.triggered || loop_guard.tripped {
                             worker_ref.cancel(&rid).await;
                             if parser.finish_reason == "tool_calls" {
                                 finish = "tool_calls".to_string();
@@ -665,7 +719,15 @@ async fn responses_endpoint(State(st): State<AppState>, Json(body): Json<Value>)
     if job.stream {
         return run_openai_chat(st, job).await;
     }
-    let out = match collect_worker_output(&st.worker, job.req, job.tool_names, job.stops).await {
+    let out = match collect_worker_output(
+        &st.worker,
+        job.req,
+        job.tool_names,
+        job.stops,
+        job.json_mode,
+    )
+    .await
+    {
         Ok(o) => o,
         Err(e) => return err_resp(e),
     };
@@ -714,7 +776,19 @@ async fn responses_endpoint(State(st): State<AppState>, Json(body): Json<Value>)
     .into_response()
 }
 
-async fn anthropic_count_tokens(Json(body): Json<Value>) -> Json<Value> {
+async fn anthropic_count_tokens(
+    State(st): State<AppState>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if let Ok(oai) = anthropic_to_openai(&body)
+        && let Ok(job) = prepare_openai_job(&st, &oai)
+        && let Ok(exact) = st
+            .worker
+            .count_tokens(job.req.messages, job.req.tools, job.req.reasoning_effort)
+            .await
+    {
+        return Json(json!({ "input_tokens": exact }));
+    }
     let serialized = serde_json::to_string(&body).unwrap_or_default();
     let est = (serialized.len() / 4).max(1);
     Json(json!({ "input_tokens": est }))
@@ -732,7 +806,15 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
     let model_id = st.model_id.clone();
 
     if !job.stream {
-        let out = match collect_worker_output(&st.worker, job.req, job.tool_names, job.stops).await {
+        let out = match collect_worker_output(
+            &st.worker,
+            job.req,
+            job.tool_names,
+            job.stops,
+            job.json_mode,
+        )
+        .await
+        {
             Ok(o) => o,
             Err(e) => return err_resp(e),
         };
@@ -769,7 +851,7 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
         .into_response();
     }
 
-    let (rid, mut rx) = match st.worker.submit(job.req).await {
+    let ws = match st.worker.submit(job.req).await {
         Ok(r) => r,
         Err(e) => {
             return err_resp(ApiError {
@@ -779,35 +861,58 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
             });
         }
     };
+    let rid = ws.rid;
+    let mut rx = ws.rx;
+    let permit = ws._permit;
     let mut parser = OutputParser::new(st.worker.ready.special_ids.clone(), job.tool_names);
     let mut stop_matcher = StopMatcher::new(job.stops);
+    let mut loop_guard = RepeatLoopGuard::new();
     let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let worker_ref = Arc::clone(&st.worker);
     let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..24]);
 
     tokio::spawn(async move {
-        let start_ev = json!({
-            "type": "message_start",
-            "message": {
-                "id": msg_id,
-                "type": "message",
-                "role": "assistant",
-                "content": [],
-                "model": model_id,
-                "stop_reason": Value::Null,
-                "usage": {"input_tokens": 0, "output_tokens": 0}
-            }
-        });
-        let _ = sse_tx.send(Ok(
-            Event::default().event("message_start").data(start_ev.to_string()),
-        ));
-
+        let _permit = permit;
+        let mut msg_started = false;
         let mut cur_kind: Option<&'static str> = None;
         let mut block_idx = 0usize;
         let mut completion_tokens = 0usize;
         let mut prompt_tokens = 0usize;
         let mut cached_tokens = 0usize;
         let mut finish = "end_turn";
+
+        fn maybe_send_msg_start(
+            msg_started: &mut bool,
+            sse_tx: &tokio::sync::mpsc::UnboundedSender<Result<Event, Infallible>>,
+            msg_id: &str,
+            model_id: &str,
+            prompt_tokens: usize,
+            cached_tokens: usize,
+        ) {
+            if *msg_started {
+                return;
+            }
+            *msg_started = true;
+            let start_ev = json!({
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": model_id,
+                    "stop_reason": Value::Null,
+                    "usage": {
+                        "input_tokens": prompt_tokens,
+                        "output_tokens": 0,
+                        "cache_read_input_tokens": cached_tokens
+                    }
+                }
+            });
+            let _ = sse_tx.send(Ok(
+                Event::default().event("message_start").data(start_ev.to_string()),
+            ));
+        }
 
         while let Some(ev) = rx.recv().await {
             if sse_tx.is_closed() {
@@ -822,13 +927,33 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                 } => {
                     prompt_tokens = pt;
                     cached_tokens = cached;
+                    maybe_send_msg_start(
+                        &mut msg_started,
+                        &sse_tx,
+                        &msg_id,
+                        &model_id,
+                        prompt_tokens,
+                        cached_tokens,
+                    );
                 }
+                WorkerEvent::Tokenized { .. } => {}
                 WorkerEvent::Tokens(pairs) => {
+                    maybe_send_msg_start(
+                        &mut msg_started,
+                        &sse_tx,
+                        &msg_id,
+                        &model_id,
+                        prompt_tokens,
+                        cached_tokens,
+                    );
                     for (tid, piece) in pairs {
                         completion_tokens += 1;
                         for pe in parser.feed(tid, &piece) {
                             match pe {
                                 ParseEvent::Reasoning(s) => {
+                                    if loop_guard.push(&s) {
+                                        break;
+                                    }
                                     if cur_kind != Some("thinking") {
                                         if cur_kind.is_some() {
                                             let _ = sse_tx.send(Ok(Event::default()
@@ -846,6 +971,9 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                                         .data(json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"thinking_delta","thinking":s}}).to_string())));
                                 }
                                 ParseEvent::Content(s) => {
+                                    if loop_guard.push(&s) {
+                                        break;
+                                    }
                                     let safe = stop_matcher.push(&s);
                                     if !safe.is_empty() {
                                         if cur_kind != Some("text") {
@@ -886,7 +1014,7 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                                 }
                             }
                         }
-                        if parser.done || stop_matcher.triggered {
+                        if parser.done || stop_matcher.triggered || loop_guard.tripped {
                             worker_ref.cancel(&rid).await;
                             if parser.finish_reason == "tool_calls" {
                                 finish = "tool_use";
@@ -894,7 +1022,7 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                             break;
                         }
                     }
-                    if parser.done || stop_matcher.triggered {
+                    if parser.done || stop_matcher.triggered || loop_guard.tripped {
                         break;
                     }
                 }
@@ -908,6 +1036,14 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                     prompt_tokens = pt;
                     completion_tokens = ct;
                     cached_tokens = cached;
+                    maybe_send_msg_start(
+                        &mut msg_started,
+                        &sse_tx,
+                        &msg_id,
+                        &model_id,
+                        prompt_tokens,
+                        cached_tokens,
+                    );
                     finish = if parser.finish_reason == "tool_calls" {
                         "tool_use"
                     } else if finish_reason == "length" {
@@ -925,6 +1061,14 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                 }
             }
         }
+        maybe_send_msg_start(
+            &mut msg_started,
+            &sse_tx,
+            &msg_id,
+            &model_id,
+            prompt_tokens,
+            cached_tokens,
+        );
         let tail = stop_matcher.flush();
         if !tail.is_empty() {
             if cur_kind != Some("text") {

@@ -157,18 +157,16 @@ fn canonical_tool_sig(args: &Value) -> String {
         .join(" ")
 }
 
-/// Detect stuck agent tool-call loops and append a transient user nudge.
+/// Detect stuck agent tool-call loops (3+ identical repeats or A-B-A-B oscillation) and append a transient tail nudge.
 pub fn apply_repetition_guard(messages: &mut Vec<Value>) {
-    const MIN_STREAK: usize = 6;
-    const MAX_RESULT_CHARS: usize = 200;
+    const MIN_STREAK: usize = 3;
+    const MAX_RESULT_CHARS: usize = 240;
     if messages.len() < 2 * MIN_STREAK {
         return;
     }
-    let mut streak = 0usize;
-    let mut tool_name: Option<String> = None;
-    let mut arg_sig: Option<String> = None;
+    let mut pairs: Vec<(String, String)> = Vec::new();
     let mut i = messages.len() - 1;
-    while i >= 1 {
+    while i >= 1 && pairs.len() < 6 {
         let m_tool = &messages[i];
         let m_asst = &messages[i - 1];
         if m_tool.get("role").and_then(|v| v.as_str()) != Some("tool")
@@ -204,27 +202,30 @@ pub fn apply_repetition_guard(messages: &mut Vec<Value>) {
                 .and_then(|f| f.get("arguments"))
                 .unwrap_or(&Value::Null),
         );
-        match (&tool_name, &arg_sig) {
-            (None, None) => {
-                tool_name = Some(name.to_string());
-                arg_sig = Some(sig);
-            }
-            (Some(tn), Some(asig)) if tn == name && asig == &sig => {}
-            _ => break,
-        }
-        streak += 1;
+        pairs.push((name.to_string(), sig));
         if i < 2 {
             break;
         }
         i -= 2;
     }
-    if streak >= MIN_STREAK
-        && let Some(name) = tool_name {
-            messages.push(json!({
-                "role": "user",
-                "content": format!("You have made nearly the same {name} call {streak} times in a row. Try a different step or give your answer.")
-            }));
-        }
+
+    if pairs.len() >= MIN_STREAK && pairs[1..MIN_STREAK].iter().all(|p| p == &pairs[0]) {
+        let name = &pairs[0].0;
+        let streak = pairs.iter().take_while(|p| *p == &pairs[0]).count();
+        messages.push(json!({
+            "role": "user",
+            "content": format!("You have made nearly the same {name} call {streak} times in a row. Change strategy or give your final answer.")
+        }));
+    } else if pairs.len() >= 4
+        && pairs[0] == pairs[2]
+        && pairs[1] == pairs[3]
+        && pairs[0] != pairs[1]
+    {
+        messages.push(json!({
+            "role": "user",
+            "content": format!("You are alternating between {} and {} without making progress. Pick a different action or answer directly.", pairs[1].0, pairs[0].0)
+        }));
+    }
 }
 
 pub fn parse_stop_sequences(req: &Map<String, Value>) -> Vec<String> {
@@ -244,12 +245,21 @@ pub fn parse_stop_sequences(req: &Map<String, Value>) -> Vec<String> {
     stops
 }
 
-/// Filter declared tools according to OpenAI or Anthropic `tool_choice` (`"none"`, named tool/function, or pass-through).
+fn tool_def_name(tool: &Value) -> &str {
+    tool.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| tool.get("name").and_then(|v| v.as_str()))
+        .unwrap_or("")
+}
+
+/// Filter declared tools according to OpenAI or Anthropic `tool_choice` and sort deterministically for KV prefix stability.
 pub fn filter_tools_by_choice(
     tools: Option<Vec<Value>>,
     choice: Option<&Value>,
 ) -> Option<Vec<Value>> {
-    let tools = tools?;
+    let mut tools = tools?;
+    tools.sort_by(|a, b| tool_def_name(a).cmp(tool_def_name(b)));
     match choice {
         Some(Value::String(s)) if s.eq_ignore_ascii_case("none") => None,
         Some(Value::Object(obj)) => {
@@ -265,13 +275,7 @@ pub fn filter_tools_by_choice(
             if let Some(name) = target_name {
                 let filtered: Vec<Value> = tools
                     .into_iter()
-                    .filter(|tool| {
-                        tool.get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(|v| v.as_str())
-                            .or_else(|| tool.get("name").and_then(|v| v.as_str()))
-                            == Some(name)
-                    })
+                    .filter(|tool| tool_def_name(tool) == name)
                     .collect();
                 if filtered.is_empty() { None } else { Some(filtered) }
             } else {
@@ -280,6 +284,91 @@ pub fn filter_tools_by_choice(
         }
         _ => Some(tools),
     }
+}
+
+fn append_tail_constraint(messages: &mut Vec<Value>, note: String) {
+    if let Some(last) = messages.last_mut()
+        && let Some(obj) = last.as_object_mut()
+        && obj.get("role").and_then(|v| v.as_str()) == Some("user")
+    {
+        let existing = obj.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let merged = if existing.is_empty() {
+            note
+        } else {
+            format!("{existing}\n\n{note}")
+        };
+        obj.insert("content".into(), Value::String(merged));
+        return;
+    }
+    messages.push(json!({"role": "user", "content": note}));
+}
+
+/// Inject tail-only structured JSON (`response_format`) and required tool-use constraints without invalidating leading KV prefixes.
+pub fn apply_structured_constraints(
+    oai: &Map<String, Value>,
+    messages: &mut Vec<Value>,
+    tools: Option<&[Value]>,
+) -> bool {
+    let mut json_mode = false;
+    if let Some(rf) = oai.get("response_format").and_then(|v| v.as_object()) {
+        let rtype = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if rtype == "json_object" {
+            json_mode = true;
+            append_tail_constraint(
+                messages,
+                "Respond with a single valid JSON object only. Do not include markdown fences or commentary.".to_string(),
+            );
+        } else if rtype == "json_schema" {
+            json_mode = true;
+            let schema_val = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .unwrap_or(&Value::Null);
+            let compact = serde_json::to_string(schema_val).unwrap_or_else(|_| "{}".to_string());
+            append_tail_constraint(
+                messages,
+                format!(
+                    "Respond with a single valid JSON object conforming strictly to this JSON Schema without markdown fences: {compact}"
+                ),
+            );
+        }
+    }
+
+    let tool_required = match oai.get("tool_choice") {
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("required"),
+        Some(Value::Object(obj)) => {
+            let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            t.eq_ignore_ascii_case("any") || t.eq_ignore_ascii_case("tool") || obj.get("function").is_some()
+        }
+        _ => false,
+    };
+    if tool_required && tools.is_some_and(|t| !t.is_empty()) {
+        append_tail_constraint(
+            messages,
+            "You must invoke one of the declared tools in your response.".to_string(),
+        );
+    }
+    json_mode
+}
+
+/// Keep near-greedy structured/tool coding calls at 0.0 so DSpark 4-bit speculative verification stays enabled.
+pub fn calibrate_temperature(raw_temp: f64, structured: bool) -> f64 {
+    if !raw_temp.is_finite() || raw_temp <= 0.05 {
+        return 0.0;
+    }
+    if structured && raw_temp <= 0.25 {
+        return 0.0;
+    }
+    raw_temp
+}
+
+pub fn strip_json_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after) = trimmed.strip_prefix("```") {
+        let body = after.find('\n').map(|n| &after[n + 1..]).unwrap_or(after);
+        return body.strip_suffix("```").unwrap_or(body).trim().to_string();
+    }
+    trimmed.to_string()
 }
 
 pub fn extract_tool_names(tools: Option<&[Value]>) -> HashSet<String> {
@@ -546,10 +635,13 @@ pub fn responses_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> 
     if let Some(m) = obj.get("max_output_tokens") {
         oai.insert("max_tokens".into(), m.clone());
     }
-    for key in ["temperature", "top_p", "stream", "cache_prompt"] {
+    for key in ["temperature", "top_p", "stream", "cache_prompt", "tool_choice", "stop", "strict_context"] {
         if let Some(v) = obj.get(key) {
             oai.insert(key.into(), v.clone());
         }
+    }
+    if let Some(fmt) = obj.get("text").and_then(|t| t.get("format")) {
+        oai.insert("response_format".into(), fmt.clone());
     }
     if let Some(eff) = obj.get("reasoning").and_then(|r| r.get("effort")) {
         oai.insert("reasoning_effort".into(), eff.clone());
@@ -627,5 +719,33 @@ mod tests {
 
         let req = serde_json::from_str::<Map<String, Value>>(r#"{"stop":["\nUser:","DONE"]}"#).unwrap();
         assert_eq!(parse_stop_sequences(&req), vec!["\nUser:", "DONE"]);
+    }
+
+    #[test]
+    fn sorts_tools_snaps_temp_and_injects_structured_constraints() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "write"}}),
+            json!({"type": "function", "function": {"name": "bash"}}),
+        ];
+        let sorted = filter_tools_by_choice(Some(tools), None).unwrap();
+        assert_eq!(sorted[0]["function"]["name"].as_str(), Some("bash"));
+        assert_eq!(sorted[1]["function"]["name"].as_str(), Some("write"));
+
+        let oai: Map<String, Value> = serde_json::from_value(json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "out", "schema": {"type": "object", "required": ["ok"]}}
+            },
+            "tool_choice": "required"
+        }))
+        .unwrap();
+        let mut msgs = vec![json!({"role": "user", "content": "check status"})];
+        assert!(apply_structured_constraints(&oai, &mut msgs, Some(&sorted)));
+        let txt = msgs[0]["content"].as_str().unwrap();
+        assert!(txt.contains("JSON Schema"));
+        assert!(txt.contains("declared tools"));
+        assert_eq!(calibrate_temperature(0.2, true), 0.0);
+        assert_eq!(calibrate_temperature(0.7, false), 0.7);
+        assert_eq!(strip_json_fences("```json\n{\"ok\":true}\n```"), "{\"ok\":true}");
     }
 }
