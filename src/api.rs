@@ -1,6 +1,6 @@
 use crate::api_types::{
     ApiError, anthropic_to_openai, apply_repetition_guard, extract_tool_names,
-    normalize_openai_messages, responses_to_openai,
+    filter_tools_by_choice, normalize_openai_messages, parse_stop_sequences, responses_to_openai,
 };
 use crate::parser::{OutputParser, ParseEvent, ParsedToolCall, ParsedToolFunction};
 use crate::telemetry::take_snapshot;
@@ -121,6 +121,7 @@ async fn list_models(State(st): State<AppState>) -> Json<Value> {
 struct PreparedJob {
     req: WorkerRequest,
     tool_names: HashSet<String>,
+    stops: Vec<String>,
     stream: bool,
     include_usage: bool,
 }
@@ -133,8 +134,10 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
     if st.repeat_guard {
         apply_repetition_guard(&mut messages);
     }
-    let tool_names = extract_tool_names(oai);
-    let tools = oai.get("tools").and_then(|v| v.as_array()).cloned();
+    let raw_tools = oai.get("tools").and_then(|v| v.as_array()).cloned();
+    let tools = filter_tools_by_choice(raw_tools, oai.get("tool_choice"));
+    let tool_names = extract_tool_names(tools.as_deref());
+    let stops = parse_stop_sequences(oai);
 
     let effort = oai
         .get("reasoning_effort")
@@ -165,6 +168,10 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let context_limit = parse_model_context_override(oai.get("model").and_then(|v| v.as_str()));
+    let max_thinking_tokens = oai
+        .get("max_thinking_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
 
     Ok(PreparedJob {
         req: WorkerRequest {
@@ -173,6 +180,7 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
             tools,
             reasoning_effort: Some(effort),
             context_limit,
+            max_thinking_tokens,
             max_tokens,
             temperature: temp,
             top_p,
@@ -180,8 +188,194 @@ fn prepare_openai_job(st: &AppState, oai: &Map<String, Value>) -> Result<Prepare
             cache_prompt,
         },
         tool_names,
+        stops,
         stream,
         include_usage,
+    })
+}
+
+struct StopMatcher {
+    stops: Vec<String>,
+    max_hold: usize,
+    pending: String,
+    pub triggered: bool,
+}
+
+impl StopMatcher {
+    fn new(stops: Vec<String>) -> Self {
+        let max_hold = stops
+            .iter()
+            .map(|s| s.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        Self {
+            stops,
+            max_hold,
+            pending: String::new(),
+            triggered: false,
+        }
+    }
+
+    fn push(&mut self, piece: &str) -> String {
+        if self.triggered || piece.is_empty() {
+            return String::new();
+        }
+        if self.stops.is_empty() {
+            return piece.to_string();
+        }
+        self.pending.push_str(piece);
+        let mut earliest: Option<usize> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.pending.find(s) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        if let Some(cut) = earliest {
+            self.triggered = true;
+            let emit = self.pending[..cut].to_string();
+            self.pending.clear();
+            return emit;
+        }
+        if self.pending.len() <= self.max_hold {
+            return String::new();
+        }
+        let mut split = self.pending.len() - self.max_hold;
+        while split > 0 && !self.pending.is_char_boundary(split) {
+            split -= 1;
+        }
+        if split == 0 {
+            return String::new();
+        }
+        let emit = self.pending[..split].to_string();
+        self.pending.drain(..split);
+        emit
+    }
+
+    fn flush(&mut self) -> String {
+        if self.triggered {
+            self.pending.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
+struct CollectedOutput {
+    reasoning: String,
+    content: String,
+    tool_calls: Vec<(String, String, String)>,
+    finish_reason: String,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+}
+
+async fn collect_worker_output(
+    worker: &WorkerClient,
+    req: WorkerRequest,
+    tool_names: HashSet<String>,
+    stops: Vec<String>,
+) -> Result<CollectedOutput, ApiError> {
+    let (rid, mut rx) = worker.submit(req).await.map_err(|e| ApiError {
+        status: 500,
+        message: e.to_string(),
+        etype: "server_error".to_string(),
+    })?;
+    let mut parser = OutputParser::new(worker.ready.special_ids.clone(), tool_names);
+    let mut stop_matcher = StopMatcher::new(stops);
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    let mut finish = "stop".to_string();
+    let mut prompt_tokens = 0usize;
+    let mut completion_tokens = 0usize;
+    let mut cached_tokens = 0usize;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            WorkerEvent::Meta {
+                prompt_tokens: pt,
+                cached_tokens: cached,
+                ..
+            } => {
+                prompt_tokens = pt;
+                cached_tokens = cached;
+            }
+            WorkerEvent::Tokens(pairs) => {
+                for (tid, piece) in pairs {
+                    completion_tokens += 1;
+                    for pe in parser.feed(tid, &piece) {
+                        match pe {
+                            ParseEvent::Reasoning(s) => reasoning.push_str(&s),
+                            ParseEvent::Content(s) => {
+                                let safe = stop_matcher.push(&s);
+                                content.push_str(&safe);
+                                if stop_matcher.triggered {
+                                    break;
+                                }
+                            }
+                            ParseEvent::Tool(id, name, args) => {
+                                tool_calls.push((id, name, args));
+                            }
+                        }
+                    }
+                    if parser.done || stop_matcher.triggered {
+                        worker.cancel(&rid).await;
+                        if parser.finish_reason == "tool_calls" {
+                            finish = "tool_calls".to_string();
+                        }
+                        content.push_str(&stop_matcher.flush());
+                        return Ok(CollectedOutput {
+                            reasoning,
+                            content,
+                            tool_calls,
+                            finish_reason: finish,
+                            prompt_tokens,
+                            completion_tokens,
+                            cached_tokens,
+                        });
+                    }
+                }
+            }
+            WorkerEvent::Done {
+                finish_reason,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                cached_tokens: cached,
+                ..
+            } => {
+                prompt_tokens = pt;
+                completion_tokens = ct;
+                cached_tokens = cached;
+                finish = if parser.finish_reason == "tool_calls" {
+                    "tool_calls".to_string()
+                } else {
+                    finish_reason
+                };
+                break;
+            }
+            WorkerEvent::Error { status, message } => {
+                return Err(ApiError {
+                    status,
+                    message,
+                    etype: "server_error".to_string(),
+                });
+            }
+        }
+    }
+    content.push_str(&stop_matcher.flush());
+    Ok(CollectedOutput {
+        reasoning,
+        content,
+        tool_calls,
+        finish_reason: finish,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
     })
 }
 
@@ -200,6 +394,64 @@ async fn chat_completions(
 }
 
 async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
+    let model_id = st.model_id.clone();
+
+    if !job.stream {
+        let out = match collect_worker_output(&st.worker, job.req, job.tool_names, job.stops).await {
+            Ok(o) => o,
+            Err(e) => return err_resp(e),
+        };
+        let tool_calls: Vec<ParsedToolCall> = out
+            .tool_calls
+            .into_iter()
+            .map(|(id, name, args)| ParsedToolCall {
+                id,
+                kind: "function".to_string(),
+                function: ParsedToolFunction {
+                    name,
+                    arguments: args,
+                },
+            })
+            .collect();
+        let mut msg = Map::new();
+        msg.insert("role".into(), Value::String("assistant".into()));
+        if out.content.is_empty() && !tool_calls.is_empty() {
+            msg.insert("content".into(), Value::Null);
+        } else {
+            msg.insert("content".into(), Value::String(out.content));
+        }
+        if !out.reasoning.is_empty() {
+            msg.insert("reasoning_content".into(), Value::String(out.reasoning));
+        }
+        if !tool_calls.is_empty() {
+            msg.insert(
+                "tool_calls".into(),
+                serde_json::to_value(&tool_calls).unwrap_or(Value::Null),
+            );
+        }
+
+        return Json(json!({
+            "id": format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..24]),
+            "object": "chat.completion",
+            "created": unix_ts(),
+            "model": model_id,
+            "choices": [{
+                "index": 0,
+                "message": Value::Object(msg),
+                "finish_reason": out.finish_reason,
+            }],
+            "usage": {
+                "prompt_tokens": out.prompt_tokens,
+                "completion_tokens": out.completion_tokens,
+                "total_tokens": out.prompt_tokens + out.completion_tokens,
+                "prompt_tokens_details": {
+                    "cached_tokens": out.cached_tokens
+                }
+            }
+        }))
+        .into_response();
+    }
+
     let (rid, mut rx) = match st.worker.submit(job.req).await {
         Ok(r) => r,
         Err(e) => {
@@ -211,36 +463,125 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
         }
     };
     let mut parser = OutputParser::new(st.worker.ready.special_ids.clone(), job.tool_names);
-    let model_id = st.model_id.clone();
+    let mut stop_matcher = StopMatcher::new(job.stops);
+    let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let worker_ref = Arc::clone(&st.worker);
+    let cmpl_id = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..24]);
+    let created = unix_ts();
+    let include_usage = job.include_usage;
 
-    if !job.stream {
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-        let mut finish = "stop".to_string();
+    tokio::spawn(async move {
+        let mut sent_role = false;
+        let mut tool_idx = 0usize;
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
         let mut cached_tokens = 0usize;
+        let mut finish = "stop".to_string();
 
         while let Some(ev) = rx.recv().await {
+            if sse_tx.is_closed() {
+                worker_ref.cancel(&rid).await;
+                return;
+            }
             match ev {
+                WorkerEvent::Meta {
+                    prompt_tokens: pt,
+                    cached_tokens: cached,
+                    ..
+                } => {
+                    prompt_tokens = pt;
+                    cached_tokens = cached;
+                }
                 WorkerEvent::Tokens(pairs) => {
                     for (tid, piece) in pairs {
+                        completion_tokens += 1;
                         for pe in parser.feed(tid, &piece) {
-                            match pe {
-                                ParseEvent::Reasoning(s) => reasoning.push_str(&s),
-                                ParseEvent::Content(s) => content.push_str(&s),
-                                ParseEvent::Tool(id, name, args) => {
-                                    tool_calls.push(ParsedToolCall {
-                                        id,
-                                        kind: "function".to_string(),
-                                        function: ParsedToolFunction {
-                                            name,
-                                            arguments: args,
-                                        },
-                                    });
+                            let mut delta = Map::new();
+                            let has_payload = match pe {
+                                ParseEvent::Reasoning(s) => {
+                                    delta.insert("reasoning_content".into(), Value::String(s));
+                                    true
                                 }
+                                ParseEvent::Content(s) => {
+                                    let safe = stop_matcher.push(&s);
+                                    if safe.is_empty() {
+                                        false
+                                    } else {
+                                        delta.insert("content".into(), Value::String(safe));
+                                        true
+                                    }
+                                }
+                                ParseEvent::Tool(id, name, args) => {
+                                    delta.insert(
+                                        "tool_calls".into(),
+                                        json!([{
+                                            "index": tool_idx,
+                                            "id": id,
+                                            "type": "function",
+                                            "function": {"name": name, "arguments": args}
+                                        }]),
+                                    );
+                                    tool_idx += 1;
+                                    true
+                                }
+                            };
+                            if has_payload {
+                                if !sent_role {
+                                    delta.insert("role".into(), Value::String("assistant".into()));
+                                    sent_role = true;
+                                }
+                                let chunk = json!({
+                                    "id": cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": Value::Null}]
+                                });
+                                let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
                             }
+                        }
+                        if parser.done || stop_matcher.triggered {
+                            worker_ref.cancel(&rid).await;
+                            if parser.finish_reason == "tool_calls" {
+                                finish = "tool_calls".to_string();
+                            }
+                            let tail = stop_matcher.flush();
+                            if !tail.is_empty() {
+                                let mut d = Map::new();
+                                if !sent_role {
+                                    d.insert("role".into(), Value::String("assistant".into()));
+                                }
+                                d.insert("content".into(), Value::String(tail));
+                                let chunk = json!({
+                                    "id": cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": Value::Object(d), "finish_reason": Value::Null}]
+                                });
+                                let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                            }
+                            let mut final_chunk = json!({
+                                "id": cmpl_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
+                            });
+                            if include_usage {
+                                final_chunk.as_object_mut().unwrap().insert(
+                                    "usage".into(),
+                                    json!({
+                                        "prompt_tokens": prompt_tokens,
+                                        "completion_tokens": completion_tokens,
+                                        "total_tokens": prompt_tokens + completion_tokens,
+                                        "prompt_tokens_details": {"cached_tokens": cached_tokens}
+                                    }),
+                                );
+                            }
+                            let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+                            let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                            return;
                         }
                     }
                 }
@@ -261,151 +602,50 @@ async fn run_openai_chat(st: AppState, job: PreparedJob) -> Response {
                     };
                     break;
                 }
-                WorkerEvent::Error { status, message } => {
-                    return err_resp(ApiError {
-                        status,
-                        message,
-                        etype: "server_error".to_string(),
-                    });
-                }
-            }
-        }
-
-        let mut msg = Map::new();
-        msg.insert("role".into(), Value::String("assistant".into()));
-        if content.is_empty() && !tool_calls.is_empty() {
-            msg.insert("content".into(), Value::Null);
-        } else {
-            msg.insert("content".into(), Value::String(content));
-        }
-        if !reasoning.is_empty() {
-            msg.insert("reasoning_content".into(), Value::String(reasoning));
-        }
-        if !tool_calls.is_empty() {
-            msg.insert(
-                "tool_calls".into(),
-                serde_json::to_value(&tool_calls).unwrap_or(Value::Null),
-            );
-        }
-
-        return Json(json!({
-            "id": format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..24]),
-            "object": "chat.completion",
-            "created": unix_ts(),
-            "model": model_id,
-            "choices": [{
-                "index": 0,
-                "message": Value::Object(msg),
-                "finish_reason": finish,
-            }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-                "prompt_tokens_details": {
-                    "cached_tokens": cached_tokens
-                }
-            }
-        }))
-        .into_response();
-    }
-
-    let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
-    let worker_ref = Arc::clone(&st.worker);
-    let cmpl_id = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..24]);
-    let created = unix_ts();
-    let include_usage = job.include_usage;
-
-    tokio::spawn(async move {
-        let mut sent_role = false;
-        let mut tool_idx = 0usize;
-        while let Some(ev) = rx.recv().await {
-            if sse_tx.is_closed() {
-                worker_ref.cancel(&rid).await;
-                break;
-            }
-            match ev {
-                WorkerEvent::Tokens(pairs) => {
-                    for (tid, piece) in pairs {
-                        for pe in parser.feed(tid, &piece) {
-                            let mut delta = Map::new();
-                            if !sent_role {
-                                delta.insert("role".into(), Value::String("assistant".into()));
-                                sent_role = true;
-                            }
-                            match pe {
-                                ParseEvent::Reasoning(s) => {
-                                    delta.insert("reasoning_content".into(), Value::String(s));
-                                }
-                                ParseEvent::Content(s) => {
-                                    delta.insert("content".into(), Value::String(s));
-                                }
-                                ParseEvent::Tool(id, name, args) => {
-                                    delta.insert(
-                                        "tool_calls".into(),
-                                        json!([{
-                                            "index": tool_idx,
-                                            "id": id,
-                                            "type": "function",
-                                            "function": {"name": name, "arguments": args}
-                                        }]),
-                                    );
-                                    tool_idx += 1;
-                                }
-                            }
-                            let chunk = json!({
-                                "id": cmpl_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_id,
-                                "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": Value::Null}]
-                            });
-                            let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
-                        }
-                    }
-                }
-                WorkerEvent::Done {
-                    finish_reason,
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_tokens,
-                    ..
-                } => {
-                    let finish = if parser.finish_reason == "tool_calls" {
-                        "tool_calls".to_string()
-                    } else {
-                        finish_reason
-                    };
-                    let mut final_chunk = json!({
-                        "id": cmpl_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
-                    });
-                    if include_usage {
-                        final_chunk.as_object_mut().unwrap().insert(
-                            "usage".into(),
-                            json!({
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                                "total_tokens": prompt_tokens + completion_tokens,
-                                "prompt_tokens_details": {"cached_tokens": cached_tokens}
-                            }),
-                        );
-                    }
-                    let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
-                    break;
-                }
                 WorkerEvent::Error { message, .. } => {
                     let _ = sse_tx.send(Ok(
                         Event::default().data(json!({"error": {"message": message}}).to_string()),
                     ));
-                    break;
+                    return;
                 }
             }
         }
+        let tail = stop_matcher.flush();
+        if !tail.is_empty() {
+            let mut d = Map::new();
+            if !sent_role {
+                d.insert("role".into(), Value::String("assistant".into()));
+            }
+            d.insert("content".into(), Value::String(tail));
+            let chunk = json!({
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{"index": 0, "delta": Value::Object(d), "finish_reason": Value::Null}]
+            });
+            let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+        }
+        let mut final_chunk = json!({
+            "id": cmpl_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_id,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
+        });
+        if include_usage {
+            final_chunk.as_object_mut().unwrap().insert(
+                "usage".into(),
+                json!({
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens}
+                }),
+            );
+        }
+        let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
     });
 
     Sse::new(UnboundedReceiverStream::new(sse_rx))
@@ -425,75 +665,29 @@ async fn responses_endpoint(State(st): State<AppState>, Json(body): Json<Value>)
     if job.stream {
         return run_openai_chat(st, job).await;
     }
-    let (_rid, mut rx) = match st.worker.submit(job.req).await {
-        Ok(r) => r,
-        Err(e) => {
-            return err_resp(ApiError {
-                status: 500,
-                message: e.to_string(),
-                etype: "server_error".to_string(),
-            });
-        }
+    let out = match collect_worker_output(&st.worker, job.req, job.tool_names, job.stops).await {
+        Ok(o) => o,
+        Err(e) => return err_resp(e),
     };
-    let mut parser = OutputParser::new(st.worker.ready.special_ids.clone(), job.tool_names);
-    let mut reasoning = String::new();
-    let mut content = String::new();
-    let mut calls = Vec::new();
-    let mut pt = 0usize;
-    let mut ct = 0usize;
-    let mut cached = 0usize;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            WorkerEvent::Tokens(pairs) => {
-                for (tid, piece) in pairs {
-                    for pe in parser.feed(tid, &piece) {
-                        match pe {
-                            ParseEvent::Reasoning(s) => reasoning.push_str(&s),
-                            ParseEvent::Content(s) => content.push_str(&s),
-                            ParseEvent::Tool(id, name, args) => calls.push((id, name, args)),
-                        }
-                    }
-                }
-            }
-            WorkerEvent::Done {
-                prompt_tokens,
-                completion_tokens,
-                cached_tokens,
-                ..
-            } => {
-                pt = prompt_tokens;
-                ct = completion_tokens;
-                cached = cached_tokens;
-                break;
-            }
-            WorkerEvent::Error { status, message } => {
-                return err_resp(ApiError {
-                    status,
-                    message,
-                    etype: "server_error".to_string(),
-                });
-            }
-        }
-    }
     let mut output = Vec::new();
-    if !reasoning.is_empty() {
+    if !out.reasoning.is_empty() {
         output.push(json!({
             "id": format!("rs_{}", &Uuid::new_v4().simple().to_string()[..24]),
             "type": "reasoning",
             "status": "completed",
-            "summary": [{"type": "summary_text", "text": reasoning}],
+            "summary": [{"type": "summary_text", "text": out.reasoning}],
         }));
     }
-    if !content.is_empty() || calls.is_empty() {
+    if !out.content.is_empty() || out.tool_calls.is_empty() {
         output.push(json!({
             "id": format!("msg_{}", &Uuid::new_v4().simple().to_string()[..24]),
             "type": "message",
             "status": "completed",
             "role": "assistant",
-            "content": [{"type": "output_text", "text": content, "annotations": []}],
+            "content": [{"type": "output_text", "text": out.content, "annotations": []}],
         }));
     }
-    for (id, name, args) in calls {
+    for (id, name, args) in out.tool_calls {
         output.push(json!({
             "id": format!("fc_{}", &Uuid::new_v4().simple().to_string()[..24]),
             "type": "function_call",
@@ -511,10 +705,10 @@ async fn responses_endpoint(State(st): State<AppState>, Json(body): Json<Value>)
         "model": st.model_id,
         "output": output,
         "usage": {
-            "input_tokens": pt,
-            "output_tokens": ct,
-            "total_tokens": pt + ct,
-            "input_tokens_details": {"cached_tokens": cached}
+            "input_tokens": out.prompt_tokens,
+            "output_tokens": out.completion_tokens,
+            "total_tokens": out.prompt_tokens + out.completion_tokens,
+            "input_tokens_details": {"cached_tokens": out.cached_tokens}
         }
     }))
     .into_response()
@@ -535,80 +729,25 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
         Ok(j) => j,
         Err(e) => return err_resp(e),
     };
-    let (rid, mut rx) = match st.worker.submit(job.req).await {
-        Ok(r) => r,
-        Err(e) => {
-            return err_resp(ApiError {
-                status: 500,
-                message: e.to_string(),
-                etype: "server_error".to_string(),
-            });
-        }
-    };
-    let mut parser = OutputParser::new(st.worker.ready.special_ids.clone(), job.tool_names);
     let model_id = st.model_id.clone();
 
     if !job.stream {
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut calls = Vec::new();
-        let mut finish = "stop".to_string();
-        let mut pt = 0usize;
-        let mut ct = 0usize;
-        let mut cached = 0usize;
-
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                WorkerEvent::Tokens(pairs) => {
-                    for (tid, piece) in pairs {
-                        for pe in parser.feed(tid, &piece) {
-                            match pe {
-                                ParseEvent::Reasoning(s) => reasoning.push_str(&s),
-                                ParseEvent::Content(s) => content.push_str(&s),
-                                ParseEvent::Tool(id, name, args) => calls.push((id, name, args)),
-                            }
-                        }
-                    }
-                }
-                WorkerEvent::Done {
-                    finish_reason,
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_tokens,
-                    ..
-                } => {
-                    pt = prompt_tokens;
-                    ct = completion_tokens;
-                    cached = cached_tokens;
-                    finish = if parser.finish_reason == "tool_calls" {
-                        "tool_calls".to_string()
-                    } else {
-                        finish_reason
-                    };
-                    break;
-                }
-                WorkerEvent::Error { status, message } => {
-                    return err_resp(ApiError {
-                        status,
-                        message,
-                        etype: "server_error".to_string(),
-                    });
-                }
-            }
-        }
-
+        let out = match collect_worker_output(&st.worker, job.req, job.tool_names, job.stops).await {
+            Ok(o) => o,
+            Err(e) => return err_resp(e),
+        };
         let mut blocks = Vec::new();
-        if !reasoning.is_empty() {
-            blocks.push(json!({"type": "thinking", "thinking": reasoning}));
+        if !out.reasoning.is_empty() {
+            blocks.push(json!({"type": "thinking", "thinking": out.reasoning}));
         }
-        if !content.is_empty() || (blocks.is_empty() && calls.is_empty()) {
-            blocks.push(json!({"type": "text", "text": content}));
+        if !out.content.is_empty() || (blocks.is_empty() && out.tool_calls.is_empty()) {
+            blocks.push(json!({"type": "text", "text": out.content}));
         }
-        for (id, name, args) in calls {
+        for (id, name, args) in out.tool_calls {
             let inp: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
             blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": inp}));
         }
-        let stop_reason = match finish.as_str() {
+        let stop_reason = match out.finish_reason.as_str() {
             "tool_calls" => "tool_use",
             "length" => "max_tokens",
             _ => "end_turn",
@@ -622,14 +761,26 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
             "stop_reason": stop_reason,
             "stop_sequence": Value::Null,
             "usage": {
-                "input_tokens": pt,
-                "output_tokens": ct,
-                "cache_read_input_tokens": cached
+                "input_tokens": out.prompt_tokens,
+                "output_tokens": out.completion_tokens,
+                "cache_read_input_tokens": out.cached_tokens
             }
         }))
         .into_response();
     }
 
+    let (rid, mut rx) = match st.worker.submit(job.req).await {
+        Ok(r) => r,
+        Err(e) => {
+            return err_resp(ApiError {
+                status: 500,
+                message: e.to_string(),
+                etype: "server_error".to_string(),
+            });
+        }
+    };
+    let mut parser = OutputParser::new(st.worker.ready.special_ids.clone(), job.tool_names);
+    let mut stop_matcher = StopMatcher::new(job.stops);
     let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let worker_ref = Arc::clone(&st.worker);
     let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..24]);
@@ -653,15 +804,28 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
 
         let mut cur_kind: Option<&'static str> = None;
         let mut block_idx = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut prompt_tokens = 0usize;
+        let mut cached_tokens = 0usize;
+        let mut finish = "end_turn";
 
         while let Some(ev) = rx.recv().await {
             if sse_tx.is_closed() {
                 worker_ref.cancel(&rid).await;
-                break;
+                return;
             }
             match ev {
+                WorkerEvent::Meta {
+                    prompt_tokens: pt,
+                    cached_tokens: cached,
+                    ..
+                } => {
+                    prompt_tokens = pt;
+                    cached_tokens = cached;
+                }
                 WorkerEvent::Tokens(pairs) => {
                     for (tid, piece) in pairs {
+                        completion_tokens += 1;
                         for pe in parser.feed(tid, &piece) {
                             match pe {
                                 ParseEvent::Reasoning(s) => {
@@ -682,21 +846,24 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                                         .data(json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"thinking_delta","thinking":s}}).to_string())));
                                 }
                                 ParseEvent::Content(s) => {
-                                    if cur_kind != Some("text") {
-                                        if cur_kind.is_some() {
+                                    let safe = stop_matcher.push(&s);
+                                    if !safe.is_empty() {
+                                        if cur_kind != Some("text") {
+                                            if cur_kind.is_some() {
+                                                let _ = sse_tx.send(Ok(Event::default()
+                                                    .event("content_block_stop")
+                                                    .data(json!({"type":"content_block_stop","index":block_idx}).to_string())));
+                                                block_idx += 1;
+                                            }
+                                            cur_kind = Some("text");
                                             let _ = sse_tx.send(Ok(Event::default()
-                                                .event("content_block_stop")
-                                                .data(json!({"type":"content_block_stop","index":block_idx}).to_string())));
-                                            block_idx += 1;
+                                                .event("content_block_start")
+                                                .data(json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"text","text":""}}).to_string())));
                                         }
-                                        cur_kind = Some("text");
                                         let _ = sse_tx.send(Ok(Event::default()
-                                            .event("content_block_start")
-                                            .data(json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"text","text":""}}).to_string())));
+                                            .event("content_block_delta")
+                                            .data(json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"text_delta","text":safe}}).to_string())));
                                     }
-                                    let _ = sse_tx.send(Ok(Event::default()
-                                        .event("content_block_delta")
-                                        .data(json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"text_delta","text":s}}).to_string())));
                                 }
                                 ParseEvent::Tool(id, name, args) => {
                                     if cur_kind.is_some() {
@@ -719,44 +886,102 @@ async fn anthropic_messages(State(st): State<AppState>, Json(body): Json<Value>)
                                 }
                             }
                         }
+                        if parser.done || stop_matcher.triggered {
+                            worker_ref.cancel(&rid).await;
+                            if parser.finish_reason == "tool_calls" {
+                                finish = "tool_use";
+                            }
+                            break;
+                        }
+                    }
+                    if parser.done || stop_matcher.triggered {
+                        break;
                     }
                 }
                 WorkerEvent::Done {
                     finish_reason,
-                    completion_tokens,
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    cached_tokens: cached,
                     ..
                 } => {
-                    if cur_kind.is_some() {
-                        let _ = sse_tx.send(Ok(Event::default()
-                            .event("content_block_stop")
-                            .data(json!({"type":"content_block_stop","index":block_idx}).to_string())));
-                    }
-                    let stop_reason = if parser.finish_reason == "tool_calls" {
+                    prompt_tokens = pt;
+                    completion_tokens = ct;
+                    cached_tokens = cached;
+                    finish = if parser.finish_reason == "tool_calls" {
                         "tool_use"
                     } else if finish_reason == "length" {
                         "max_tokens"
                     } else {
                         "end_turn"
                     };
-                    let _ = sse_tx.send(Ok(Event::default()
-                        .event("message_delta")
-                        .data(json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":Value::Null},"usage":{"output_tokens":completion_tokens}}).to_string())));
-                    let _ = sse_tx.send(Ok(Event::default()
-                        .event("message_stop")
-                        .data(json!({"type":"message_stop"}).to_string())));
                     break;
                 }
                 WorkerEvent::Error { message, .. } => {
                     let _ = sse_tx.send(Ok(Event::default()
                         .event("error")
                         .data(json!({"type":"error","error":{"type":"api_error","message":message}}).to_string())));
-                    break;
+                    return;
                 }
             }
         }
+        let tail = stop_matcher.flush();
+        if !tail.is_empty() {
+            if cur_kind != Some("text") {
+                if cur_kind.is_some() {
+                    let _ = sse_tx.send(Ok(Event::default()
+                        .event("content_block_stop")
+                        .data(json!({"type":"content_block_stop","index":block_idx}).to_string())));
+                    block_idx += 1;
+                }
+                cur_kind = Some("text");
+                let _ = sse_tx.send(Ok(Event::default()
+                    .event("content_block_start")
+                    .data(json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"text","text":""}}).to_string())));
+            }
+            let _ = sse_tx.send(Ok(Event::default()
+                .event("content_block_delta")
+                .data(json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"text_delta","text":tail}}).to_string())));
+        }
+        if cur_kind.is_some() {
+            let _ = sse_tx.send(Ok(Event::default()
+                .event("content_block_stop")
+                .data(json!({"type":"content_block_stop","index":block_idx}).to_string())));
+        }
+        let _ = sse_tx.send(Ok(Event::default()
+            .event("message_delta")
+            .data(json!({
+                "type":"message_delta",
+                "delta":{"stop_reason":finish,"stop_sequence":Value::Null},
+                "usage":{"input_tokens":prompt_tokens,"output_tokens":completion_tokens,"cache_read_input_tokens":cached_tokens}
+            }).to_string())));
+        let _ = sse_tx.send(Ok(Event::default()
+            .event("message_stop")
+            .data(json!({"type":"message_stop"}).to_string())));
     });
 
     Sse::new(UnboundedReceiverStream::new(sse_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_matcher_holds_and_trims_cleanly() {
+        let mut sm = StopMatcher::new(vec!["DONE".to_string()]);
+        assert_eq!(sm.push("hello "), "hel");
+        assert_eq!(sm.push("world DO"), "lo world");
+        assert_eq!(sm.push("NE trailing"), " ");
+        assert!(sm.triggered);
+        assert_eq!(sm.flush(), "");
+
+        // UTF-8 safe hold boundary + flush without trigger
+        let mut sm_utf8 = StopMatcher::new(vec!["STOP".to_string()]);
+        let out = format!("{}{}", sm_utf8.push("hi 🚀"), sm_utf8.flush());
+        assert_eq!(out, "hi 🚀");
+        assert!(!sm_utf8.triggered);
+    }
 }

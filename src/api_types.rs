@@ -91,13 +91,11 @@ pub fn normalize_openai_messages(raw: &Value) -> Result<Vec<Value>, ApiError> {
                 .or_else(|| obj.get("reasoning"))
                 .or_else(|| obj.get("reasoning_text"))
                 .and_then(|v| v.as_str())
-            {
-                if !rc.trim().is_empty() {
+                && !rc.trim().is_empty() {
                     norm.insert("reasoning_content".to_string(), Value::String(rc.to_string()));
                 }
-            }
-            if let Some(raw_calls) = obj.get("tool_calls") {
-                if !raw_calls.is_null() {
+            if let Some(raw_calls) = obj.get("tool_calls")
+                && !raw_calls.is_null() {
                     let calls_arr = raw_calls
                         .as_array()
                         .ok_or_else(|| ApiError::bad_request("tool_calls must be an array"))?;
@@ -130,7 +128,6 @@ pub fn normalize_openai_messages(raw: &Value) -> Result<Vec<Value>, ApiError> {
                         norm.insert("tool_calls".to_string(), Value::Array(clean_calls));
                     }
                 }
-            }
         } else if role == "tool" {
             if let Some(tid) = obj.get("tool_call_id") {
                 norm.insert("tool_call_id".to_string(), tid.clone());
@@ -221,19 +218,73 @@ pub fn apply_repetition_guard(messages: &mut Vec<Value>) {
         }
         i -= 2;
     }
-    if streak >= MIN_STREAK {
-        if let Some(name) = tool_name {
+    if streak >= MIN_STREAK
+        && let Some(name) = tool_name {
             messages.push(json!({
                 "role": "user",
                 "content": format!("You have made nearly the same {name} call {streak} times in a row. Try a different step or give your answer.")
             }));
         }
+}
+
+pub fn parse_stop_sequences(req: &Map<String, Value>) -> Vec<String> {
+    let mut stops = Vec::new();
+    match req.get("stop").or_else(|| req.get("stop_sequences")) {
+        Some(Value::String(s)) if !s.is_empty() => stops.push(s.clone()),
+        Some(Value::Array(arr)) => {
+            for item in arr.iter().take(16) {
+                if let Some(s) = item.as_str()
+                    && !s.is_empty() {
+                        stops.push(s.to_string());
+                    }
+            }
+        }
+        _ => {}
+    }
+    stops
+}
+
+/// Filter declared tools according to OpenAI or Anthropic `tool_choice` (`"none"`, named tool/function, or pass-through).
+pub fn filter_tools_by_choice(
+    tools: Option<Vec<Value>>,
+    choice: Option<&Value>,
+) -> Option<Vec<Value>> {
+    let tools = tools?;
+    match choice {
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("none") => None,
+        Some(Value::Object(obj)) => {
+            let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if t.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            let target_name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("name").and_then(|v| v.as_str()));
+            if let Some(name) = target_name {
+                let filtered: Vec<Value> = tools
+                    .into_iter()
+                    .filter(|tool| {
+                        tool.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| tool.get("name").and_then(|v| v.as_str()))
+                            == Some(name)
+                    })
+                    .collect();
+                if filtered.is_empty() { None } else { Some(filtered) }
+            } else {
+                Some(tools)
+            }
+        }
+        _ => Some(tools),
     }
 }
 
-pub fn extract_tool_names(req: &Map<String, Value>) -> HashSet<String> {
+pub fn extract_tool_names(tools: Option<&[Value]>) -> HashSet<String> {
     let mut names = HashSet::new();
-    if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
+    if let Some(tools) = tools {
         for t in tools {
             if let Some(name) = t
                 .get("function")
@@ -374,10 +425,22 @@ pub fn anthropic_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> 
 
     let mut oai = Map::new();
     oai.insert("messages".into(), Value::Array(out_msgs));
-    for key in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_prompt"] {
+    for key in [
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stream",
+        "cache_prompt",
+        "max_thinking_tokens",
+        "tool_choice",
+    ] {
         if let Some(v) = obj.get(key) {
             oai.insert(key.into(), v.clone());
         }
+    }
+    if let Some(stops) = obj.get("stop_sequences") {
+        oai.insert("stop".into(), stops.clone());
     }
     if let Some(effort) = obj
         .get("reasoning_effort")
@@ -439,11 +502,10 @@ pub fn responses_to_openai(req: &Value) -> Result<Map<String, Value>, ApiError> 
         .as_object()
         .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
     let mut out_msgs = Vec::new();
-    if let Some(instr) = obj.get("instructions").and_then(|v| v.as_str()) {
-        if !instr.is_empty() {
+    if let Some(instr) = obj.get("instructions").and_then(|v| v.as_str())
+        && !instr.is_empty() {
             out_msgs.push(json!({"role": "system", "content": instr}));
         }
-    }
     match obj.get("input").unwrap_or(&Value::Null) {
         Value::String(s) => out_msgs.push(json!({"role": "user", "content": s})),
         Value::Array(items) => {
@@ -546,5 +608,24 @@ mod tests {
             out[1]["tool_calls"][0]["function"]["arguments"]["command"].as_str(),
             Some("ls")
         );
+    }
+
+    #[test]
+    fn filters_tools_and_parses_stop_sequences() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "bash"}}),
+            json!({"type": "function", "function": {"name": "read"}}),
+        ];
+        assert!(filter_tools_by_choice(Some(tools.clone()), Some(&json!("none"))).is_none());
+        let picked = filter_tools_by_choice(
+            Some(tools),
+            Some(&json!({"type": "function", "function": {"name": "read"}})),
+        )
+        .unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0]["function"]["name"].as_str(), Some("read"));
+
+        let req = serde_json::from_str::<Map<String, Value>>(r#"{"stop":["\nUser:","DONE"]}"#).unwrap();
+        assert_eq!(parse_stop_sequences(&req), vec!["\nUser:", "DONE"]);
     }
 }

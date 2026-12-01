@@ -59,6 +59,8 @@ enum Cmd {
         #[arg(long, default_value = "medium")]
         reasoning_effort: String,
         #[arg(long)]
+        max_thinking_tokens: Option<usize>,
+        #[arg(long)]
         no_repeat_guard: bool,
         #[arg(long)]
         no_warmup: bool,
@@ -71,6 +73,8 @@ enum Cmd {
         max_tokens: usize,
         #[arg(long, default_value = "low")]
         reasoning_effort: String,
+        #[arg(long)]
+        max_thinking_tokens: Option<usize>,
         #[arg(long, default_value_t = 8080)]
         port: u16,
     },
@@ -144,6 +148,7 @@ async fn main() -> Result<()> {
             dspark_draft_len,
             prefill_step,
             reasoning_effort,
+            max_thinking_tokens,
             no_repeat_guard,
             no_warmup,
         } => {
@@ -162,6 +167,7 @@ async fn main() -> Result<()> {
                 dspark_draft_len,
                 prefill_step,
                 reasoning_effort: reasoning_effort.clone(),
+                max_thinking_tokens,
                 no_warmup,
             };
             let w = worker::WorkerClient::spawn(&cfg).await?;
@@ -186,7 +192,20 @@ async fn main() -> Result<()> {
             let shutdown_w = Arc::clone(&w);
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = tokio::signal::ctrl_c().await;
+                    let mut sigterm = tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    )
+                    .ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
                     shutdown_w.shutdown().await;
                 })
                 .await?;
@@ -196,6 +215,7 @@ async fn main() -> Result<()> {
             context,
             max_tokens,
             reasoning_effort,
+            max_thinking_tokens,
             port,
         } => {
             let url = format!("http://127.0.0.1:{port}");
@@ -205,11 +225,9 @@ async fn main() -> Result<()> {
                 .get(format!("{url}/health"))
                 .send()
                 .await
-            {
-                if resp.status().is_success() {
+                && resp.status().is_success() {
                     return chat::run_http_chat_repl(&url, reasoning_effort, max_tokens).await;
                 }
-            }
             let model_dir = hf::resolve_cached_snapshot(&cli.model)?;
             let drafter_file = hf::resolve_cached_drafter(&cli.drafter_repo, &cli.drafter_file)?;
             let cfg = worker::WorkerConfig {
@@ -225,6 +243,7 @@ async fn main() -> Result<()> {
                 dspark_draft_len: 4,
                 prefill_step: 512,
                 reasoning_effort: reasoning_effort.clone(),
+                max_thinking_tokens,
                 no_warmup: false,
             };
             let w = worker::WorkerClient::spawn(&cfg).await?;
@@ -246,12 +265,13 @@ async fn main() -> Result<()> {
                 drafter_file,
                 kv_mode: cli.kv,
                 trim_blen: cli.trim_blen,
-                context: 16384,
+                context: 65536,
                 max_batch: 4,
                 dspark_max_batch: 4,
                 dspark_draft_len: 4,
-                prefill_step: 512,
+                prefill_step: 256,
                 reasoning_effort: "medium".to_string(),
+                max_thinking_tokens: Some(960),
                 no_warmup: false,
             };
             let w = worker::WorkerClient::spawn(&cfg).await?;

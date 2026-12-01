@@ -38,7 +38,7 @@ flowchart LR
     API["HTTP Router (:8080)<br/>/v1/chat/completions<br/>/v1/responses · /v1/messages"]
     XFORM["Schema Translator &<br/>Tool-Loop Repetition Guard"]
     FSM["OutputParser Token FSM<br/>thinking · text · tool_json"]
-    TELEM["Darwin Telemetry FFI<br/>sysctl · vm_stat · NSProcessInfo"]
+    TELEM["Darwin Telemetry FFI<br/>sysctl · host_statistics64 · NSProcessInfo"]
     UDS["NDJSON IPC Multiplexer<br/>(/tmp/inkling-m5-*.sock)"]
   end
 
@@ -172,14 +172,14 @@ xychart-beta
 Under 30+ minutes of cumulative heat soak with macOS `NSProcessInfo.thermalState = fair (1)`:
 - **Peak MLX memory stays pinned at `6.471 GB`** after turn 1, with **`0` swapouts on 7 of 8 turns**.
 - Throughput settles gracefully from **`14.28 tok/s`** to **`11.74–12.69 tok/s`** without OOM or swap death-spirals.
-- **Rust API Eval Suite (`inkling bench`):** `4/4` passed (`code_merge_intervals` at **30.03 tok/s**, `code_lru_cache`, `code_topo_sort`, `logic_knights`). Across the broader Python 5-task eval (`results_5p4gb_eval_q4.json`), `3/3` coding tasks and logic passed; multi-step arithmetic `math_train` missed (`124` vs `74.4`, `4/5` total) under the 960-token thinking cap.
+- **Rust API Eval Suite (`inkling bench`):** `4/4` passed in [`bench/results/latest_rust_bench.json`](bench/results/latest_rust_bench.json) (`code_lru_cache` at **50.47 tok/s**, `code_merge_intervals` at **49.39 tok/s** with `0` swapouts, and `prefix_cached_256` reusing **512** cached tokens out of `546` prompt tokens). Across the broader Python 5-task eval (`results_5p4gb_eval_q4.json`), `3/3` coding tasks and logic passed; multi-step arithmetic `math_train` missed (`124` vs `74.4`, `4/5` total) under the 960-token thinking cap.
 
 ---
 
 ## Seven Engineering Insights Discovered Building This Stack
 
-1. **OSX `pmset -g therm` Is Silent on M5; Read `NSProcessInfo.thermalState` via ObjC FFI.**
-   On Apple Silicon M5 (`macOS 27.2.1`), `pmset -g therm` reports `"No thermal warning level has been recorded"` even while clocks actively throttle under sustained load. [`src/telemetry.rs`](src/telemetry.rs) dynamically resolves `NSProcessInfo` + `sel_registerName("thermalState")` via `dlopen`/`objc_msgSend` to report exact thermal states (`nominal (0)`, `fair (1)`, `serious (2)`, `critical (3)`) alongside `vm_stat` swap deltas and `kern.memorystatus_level` with zero subprocess overhead.
+1. **OSX `pmset -g therm` Is Silent on M5; Read `NSProcessInfo.thermalState` via Cached ObjC FFI + Mach `host_statistics64`.**
+   On Apple Silicon M5 (`macOS 27.2.1`), `pmset -g therm` reports `"No thermal warning level has been recorded"` even while clocks actively throttle under sustained load. [`src/telemetry.rs`](src/telemetry.rs) resolves `NSProcessInfo` + `sel_registerName("thermalState")` once in a `OnceLock` and calls `host_statistics64(mach_host_self(), HOST_VM_INFO64, ...)` alongside `sysctl`, eliminating subprocess `vm_stat` spawns and repeated `dlopen` lookups on `/health`.
 2. **MLX Stream Handles Are Thread-Affine (`There is no Stream(cpu, 1) in current thread`).**
    Calling `Runtime.load(...)` on the main thread and starting `ContinuousBatchScheduler(..., auto_start=True)` on a second thread triggers MLX CPU stream errors during batched decode. [`worker/inkling_worker.py`](worker/inkling_worker.py) pins `Runtime.load` and `scheduler.run_forever()` (`auto_start=False`) to one dedicated `ThreadPoolExecutor(max_workers=1)` thread, keeping all Metal/CPU ops thread-affine while Rust handles network concurrency.
 3. **`LAMQ_DRAFTER_TRIM_BLEN=1` + `dspark_draft_len=4` Wins Once the Chassis Warms Up.**
@@ -190,8 +190,8 @@ Under 30+ minutes of cumulative heat soak with macOS `NSProcessInfo.thermalState
    Hugging Face CLI retries sometimes leave stale `*.incomplete` files in `blobs/` even after a later download completes every symlink in `snapshots/<rev>/`. [`src/hf.rs`](src/hf.rs) verifies every required weight file via resolved `fs::metadata` symlinks inside the snapshot instead of scanning `blobs/` alone, avoiding redundant 5.1 GB re-downloads.
 6. **`512` Prefill Quantum > Auto (`-1`) on 16 GB.**
    Pinning `--prefill-step 512` (or `256` at 16K) keeps Metal intermediate tensors inside remaining RAM headroom instead of pushing pageouts onto NVMe swap.
-7. **Think-Budget Calibration (`--reasoning-effort low`).**
-   Inkling 2 Mini is trained as a looped reasoning model; unbounded thinking can consume small `max_tokens` budgets (`32–128`) before emitting final text or `tool_calls`. Defaulting agent workflows to `low` keeps tool turns crisp without starving reasoning.
+7. **Think-Budget Calibration, Early Usage Metadata & Clean `SIGTERM` Worker Teardown.**
+   Inkling 2 Mini is trained as a looped reasoning model; unbounded thinking can consume small `max_tokens` budgets (`32–128`) before emitting final text or `tool_calls`. [`worker/inkling_worker.py`](worker/inkling_worker.py) maps `EFFORT_THINKING_CAPS` directly into `ContinuousBatchScheduler` (`none=0`, `minimal=128`, `low=384`, `medium=960`, `high=2048`) plus explicit `--max-thinking-tokens` / per-request `max_thinking_tokens`, emits exact `prompt_tokens` and `cached_tokens` via `WorkerEvent::Meta` before token streaming, supports UTF-8-safe `stop`/`stop_sequences` and `tool_choice` (`"none"` / named function filtering), bounds UDS handlers via `ThreadPoolExecutor(max_workers=8)`, and pairs Rust `SIGINT`+`SIGTERM` handling with a parent-PID watchdog so stopping a service releases the `6.6 GB` GPU worker in under 1 second.
 
 ---
 
@@ -233,7 +233,7 @@ inkling install --yes --context 64k
 inkling doctor
 
 # 3. Start OpenAI (/v1/chat/completions, /v1/responses) + Anthropic (/v1/messages) API
-inkling serve --port 8080 --context 64k --kv q4 --prefill-step 256 --dspark-draft-len 4 --reasoning-effort low
+inkling --kv q4 serve --port 8080 --context 64k --prefill-step 256 --dspark-draft-len 4 --reasoning-effort low
 
 # 4. Launch Pi (~1K-token harness built for small/local models)
 inkling pi --dir ~/code/my-project

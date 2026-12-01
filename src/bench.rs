@@ -93,13 +93,12 @@ fn grade_case(case: &EvalCase, content: &str) -> bool {
         return out.status.success()
             && String::from_utf8_lossy(&out.stdout).contains("PASS");
     }
-    if let Some(expected) = case.expected_answer {
-        if let Some(idx) = content.rfind("ANSWER:") {
+    if let Some(expected) = case.expected_answer
+        && let Some(idx) = content.rfind("ANSWER:") {
             let tail = content[idx + 7..].trim();
             let tok = tail.split_whitespace().next().unwrap_or("");
             return tok == expected;
         }
-    }
     false
 }
 
@@ -161,8 +160,7 @@ pub async fn stream_chat_request(
                 .get("choices")
                 .and_then(|c| c.get(0))
                 .and_then(|c| c.get("delta"))
-            {
-                if delta.get("content").is_some() || delta.get("reasoning_content").is_some() {
+                && (delta.get("content").is_some() || delta.get("reasoning_content").is_some()) {
                     if ttft.is_none() {
                         ttft = Some(t0.elapsed().as_secs_f64());
                     }
@@ -170,7 +168,6 @@ pub async fn stream_chat_request(
                         content.push_str(s);
                     }
                 }
-            }
             if let Some(u) = obj.get("usage") {
                 pt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 ct = u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -219,7 +216,7 @@ pub async fn run_http_benchmark(
     let client = reqwest::Client::new();
     let mut rows = Vec::new();
 
-    // 1. Warmup + Cold/Warm + Prefix Cache test
+    // 1. Warmup + Cold/Warm + Prefix Cache test (>= 320 token shared block so PagedInklingPool blocks align cleanly)
     let code_prompt = "Write a clean Python implementation of Dijkstra's shortest path algorithm using heapq, with type hints.";
     let (mut warm, _) =
         stream_chat_request(&client, base_url, model, code_prompt, 256, "medium").await?;
@@ -236,9 +233,14 @@ pub async fn run_http_benchmark(
     );
     rows.push(warm);
 
-    // 2. Second pass over same prefix to verify prefix cache hit
+    // 2. Two passes over a shared >320-token prefix to verify PagedInklingPool KV prefix cache hits
+    let shared_repo_ctx = "Module architecture notes: ".to_string()
+        + &"Use non-blocking async I/O, bounded queues, zero-copy slices, explicit error propagation, and clean resource teardown across all handlers. ".repeat(16);
+    let prefix_p1 = format!("{shared_repo_ctx}\nQuestion 1: Summarize rule 1 in one sentence.");
+    let prefix_p2 = format!("{shared_repo_ctx}\nQuestion 2: Summarize rule 2 in one sentence.");
+    let _ = stream_chat_request(&client, base_url, model, &prefix_p1, 64, "low").await?;
     let (mut cached_run, _) =
-        stream_chat_request(&client, base_url, model, code_prompt, 256, "medium").await?;
+        stream_chat_request(&client, base_url, model, &prefix_p2, 256, "low").await?;
     cached_run.name = "prefix_cached_256".to_string();
     println!(
         "[api {:22}] ttft={:.3}s cached={} tok={} decode={:.2} tok/s",

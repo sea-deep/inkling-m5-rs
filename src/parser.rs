@@ -160,7 +160,18 @@ impl OutputParser {
             || tid == self.ids.system
             || tid == self.ids.tool
         {
+            if self.state == State::Tool {
+                self.finish_tool(&mut out);
+            }
             self.done = true;
+            return out;
+        }
+        if tid == -1 {
+            if matches!(self.state, State::Thinking | State::Text) {
+                self.emit_text(piece, &mut out);
+            } else if self.state == State::Tool {
+                self.tool_buf.push_str(piece);
+            }
             return out;
         }
 

@@ -55,16 +55,14 @@ pub fn is_snapshot_complete(repo_or_dir: &str) -> bool {
 }
 
 pub fn hf_hub_cache_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("HF_HUB_CACHE") {
-        if !p.trim().is_empty() {
+    if let Ok(p) = std::env::var("HF_HUB_CACHE")
+        && !p.trim().is_empty() {
             return PathBuf::from(p);
         }
-    }
-    if let Ok(hf_home) = std::env::var("HF_HOME") {
-        if !hf_home.trim().is_empty() {
+    if let Ok(hf_home) = std::env::var("HF_HOME")
+        && !hf_home.trim().is_empty() {
             return PathBuf::from(hf_home).join("hub");
         }
-    }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(home).join(".cache/huggingface/hub")
 }

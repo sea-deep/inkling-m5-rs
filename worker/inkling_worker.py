@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import queue
+import signal
 import socket
 import sys
 import threading
@@ -15,6 +16,14 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+
+EFFORT_THINKING_CAPS: dict[str, int | None] = {
+    "none": 0,
+    "minimal": 128,
+    "low": 384,
+    "medium": 960,
+    "high": 2048,
+}
 
 SPECIAL_NAMES = {
     "eos": "<|content_model_end_sampling|>",
@@ -62,9 +71,19 @@ def main() -> int:
     ap.add_argument("--dspark-draft-len", type=int, default=4)
     ap.add_argument("--prefill-step", type=int, default=256)
     ap.add_argument("--reasoning-effort", default="medium")
+    ap.add_argument("--max-thinking-tokens", type=int, default=None)
     ap.add_argument("--no-prefix-cache", action="store_true")
     ap.add_argument("--no-warmup", action="store_true")
     args = ap.parse_args()
+
+    stop_flag = threading.Event()
+    parent_pid = os.getppid()
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_flag.set()
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
 
     from runtime_mlx.inkling import ContinuousBatchScheduler
     from runtime_mlx.inkling.fast_kernels import _has_mpp
@@ -158,10 +177,46 @@ def main() -> int:
     write_lock = threading.Lock()
     active_cancels: dict[str, threading.Event] = {}
 
+    req_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="uds-req")
+
     def send_msg(obj: dict[str, Any]) -> None:
         line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
         with write_lock:
             conn.sendall(line)
+
+    def _finish_done(
+        rid: str,
+        batch_items: list[list[Any]],
+        pending_utf8: list[int],
+        p_done: dict[str, Any],
+        reused: int,
+        prompt_s: float,
+        finish: str,
+        prompt_len: int,
+        n_gen: int,
+        t_req0: float,
+    ) -> None:
+        reused_final = int(p_done.get("prompt_cached_tokens", reused) or reused)
+        prompt_s_final = float(p_done.get("prefill_s", prompt_s) or prompt_s)
+        finish_final = str(p_done.get("finish_reason") or finish)
+        rem = _flush_safe(hf, pending_utf8)
+        if rem:
+            batch_items.append([-1, rem])
+        if batch_items:
+            send_msg({"id": rid, "event": "tokens", "tokens": batch_items})
+        total_s = max(time.perf_counter() - t_req0, 1e-6)
+        send_msg({
+            "id": rid,
+            "event": "done",
+            "finish_reason": finish_final,
+            "prompt_tokens": prompt_len,
+            "completion_tokens": n_gen,
+            "cached_tokens": reused_final,
+            "prompt_s": round(prompt_s_final, 4),
+            "decode_s": round(max(total_s - prompt_s_final, 1e-6), 4),
+            "active_gb": round(mx.get_active_memory() / 1e9, 3),
+            "peak_gb": round(mx.get_peak_memory() / 1e9, 3),
+        })
 
     def handle_request(req: dict[str, Any]) -> None:
         rid = str(req["id"])
@@ -170,7 +225,7 @@ def main() -> int:
         try:
             messages = req.get("messages") or []
             tools = req.get("tools") or None
-            effort = req.get("reasoning_effort") or args.reasoning_effort
+            effort = str(req.get("reasoning_effort") or args.reasoning_effort).strip().lower()
             kw: dict[str, Any] = {
                 "tokenize": True,
                 "add_generation_prompt": True,
@@ -178,7 +233,11 @@ def main() -> int:
             }
             if tools:
                 kw["tools"] = tools
-            enc = tok.apply_chat_template(messages, **kw)
+            try:
+                enc = tok.apply_chat_template(messages, **kw)
+            except Exception as tmpl_exc:
+                send_msg({"id": rid, "event": "error", "status": 400, "message": f"chat template error: {tmpl_exc}"})
+                return
             if isinstance(enc, dict) or hasattr(enc, "input_ids"):
                 enc = enc["input_ids"]
             prompt_ids = [int(x) for x in enc]
@@ -195,24 +254,34 @@ def main() -> int:
                 })
                 return
             req_max = int(req.get("max_tokens") or 2048)
+            explicit_mtt = req.get("max_thinking_tokens")
+            if explicit_mtt is not None:
+                mtt = max(0, int(explicit_mtt))
+            elif effort == "none":
+                mtt = 0
+            elif args.max_thinking_tokens is not None:
+                mtt = max(0, int(args.max_thinking_tokens))
+            else:
+                mtt = EFFORT_THINKING_CAPS.get(effort, 960)
             job = {
                 "ids": prompt_ids,
                 "max_tokens": min(req_max, eff_ctx - len(prompt_ids)),
                 "temp": float(req.get("temperature") or 0.0),
                 "top_p": float(req.get("top_p") if req.get("top_p") is not None else 1.0),
                 "top_k": min(int(req.get("top_k") or 0), vocab_order_size),
+                "max_thinking_tokens": mtt,
                 "use_cache": bool(req.get("cache_prompt", True)),
             }
 
             t_req0 = time.perf_counter()
-            tok_q = scheduler.submit(job, cancel_ev.is_set)
+            tok_q = scheduler.submit(job, lambda: cancel_ev.is_set() or stop_flag.is_set())
             pending_utf8: list[int] = []
             reused = 0
             prompt_s = 0.0
             n_gen = 0
             finish = "stop"
 
-            while not cancel_ev.is_set():
+            while not cancel_ev.is_set() and not stop_flag.is_set():
                 try:
                     kind, payload = tok_q.get(timeout=0.25)
                 except queue.Empty:
@@ -220,6 +289,13 @@ def main() -> int:
                 if kind == "meta":
                     reused = int(payload.get("prompt_cached_tokens", 0) or 0)
                     prompt_s = float(payload.get("prefill_s", 0.0) or 0.0)
+                    send_msg({
+                        "id": rid,
+                        "event": "meta",
+                        "prompt_tokens": len(prompt_ids),
+                        "cached_tokens": reused,
+                        "prompt_s": round(prompt_s, 4),
+                    })
                 elif kind == "tok":
                     batch_items: list[list[Any]] = []
                     tid = int(payload)
@@ -235,51 +311,20 @@ def main() -> int:
                             n_gen += 1
                             batch_items.append([t2, _decode_safe(hf, pending_utf8, t2, special_set)])
                         elif k2 == "done":
-                            reused = int(p2.get("prompt_cached_tokens", reused) or reused)
-                            prompt_s = float(p2.get("prefill_s", prompt_s) or prompt_s)
-                            finish = str(p2.get("finish_reason") or finish)
-                            rem = _flush_safe(hf, pending_utf8)
-                            if rem:
-                                batch_items.append([ids["text"], rem])
-                            send_msg({"id": rid, "event": "tokens", "tokens": batch_items})
-                            total_s = max(time.perf_counter() - t_req0, 1e-6)
-                            send_msg({
-                                "id": rid,
-                                "event": "done",
-                                "finish_reason": finish,
-                                "prompt_tokens": len(prompt_ids),
-                                "completion_tokens": n_gen,
-                                "cached_tokens": reused,
-                                "prompt_s": round(prompt_s, 4),
-                                "decode_s": round(max(total_s - prompt_s, 1e-6), 4),
-                                "active_gb": round(mx.get_active_memory() / 1e9, 3),
-                                "peak_gb": round(mx.get_peak_memory() / 1e9, 3),
-                            })
+                            _finish_done(
+                                rid, batch_items, pending_utf8, p2, reused, prompt_s,
+                                finish, len(prompt_ids), n_gen, t_req0,
+                            )
                             return
                         elif k2 == "err":
                             send_msg({"id": rid, "event": "error", "status": 500, "message": str(p2)})
                             return
                     send_msg({"id": rid, "event": "tokens", "tokens": batch_items})
                 elif kind == "done":
-                    reused = int(payload.get("prompt_cached_tokens", reused) or reused)
-                    prompt_s = float(payload.get("prefill_s", prompt_s) or prompt_s)
-                    finish = str(payload.get("finish_reason") or finish)
-                    rem = _flush_safe(hf, pending_utf8)
-                    if rem:
-                        send_msg({"id": rid, "event": "tokens", "tokens": [[ids["text"], rem]]})
-                    total_s = max(time.perf_counter() - t_req0, 1e-6)
-                    send_msg({
-                        "id": rid,
-                        "event": "done",
-                        "finish_reason": finish,
-                        "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": n_gen,
-                        "cached_tokens": reused,
-                        "prompt_s": round(prompt_s, 4),
-                        "decode_s": round(max(total_s - prompt_s, 1e-6), 4),
-                        "active_gb": round(mx.get_active_memory() / 1e9, 3),
-                        "peak_gb": round(mx.get_peak_memory() / 1e9, 3),
-                    })
+                    _finish_done(
+                        rid, [], pending_utf8, payload, reused, prompt_s,
+                        finish, len(prompt_ids), n_gen, t_req0,
+                    )
                     return
                 elif kind == "err":
                     send_msg({"id": rid, "event": "error", "status": 500, "message": str(payload)})
@@ -289,10 +334,16 @@ def main() -> int:
         finally:
             active_cancels.pop(rid, None)
 
+    conn.settimeout(1.0)
     buf = b""
     try:
-        while True:
-            chunk = conn.recv(65536)
+        while not stop_flag.is_set():
+            if parent_pid > 1 and os.getppid() != parent_pid:
+                break
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                continue
             if not chunk:
                 break
             buf += chunk
@@ -306,8 +357,12 @@ def main() -> int:
                     if ev is not None:
                         ev.set()
                 else:
-                    threading.Thread(target=handle_request, args=(msg,), daemon=True).start()
+                    req_pool.submit(handle_request, msg)
     finally:
+        stop_flag.set()
+        for ev in list(active_cancels.values()):
+            ev.set()
+        req_pool.shutdown(wait=False, cancel_futures=True)
         scheduler.stop()
         try:
             sched_future.result(timeout=5.0)

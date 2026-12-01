@@ -226,11 +226,10 @@ fn ask_choice(
         if raw.is_empty() {
             return default_idx;
         }
-        if let Ok(n) = raw.parse::<usize>() {
-            if (1..=options.len()).contains(&n) {
+        if let Ok(n) = raw.parse::<usize>()
+            && (1..=options.len()).contains(&n) {
                 return n - 1;
             }
-        }
         let lower = raw.to_lowercase();
         if let Some((idx, _)) = options
             .iter()
@@ -511,11 +510,10 @@ fn ensure_hf_cli(py_bin: &Path, st: &Style) -> Result<PathBuf> {
         return Ok(hf);
     }
     let venv_hf = py_bin.parent().map(|d| d.join("hf"));
-    if let Some(ref p) = venv_hf {
-        if p.is_file() {
+    if let Some(ref p) = venv_hf
+        && p.is_file() {
             return Ok(p.clone());
         }
-    }
     if let Some(uv) = which_bin("uv") {
         st.step("Installing", "huggingface_hub CLI into .venv");
         run_cmd_status(
@@ -524,11 +522,10 @@ fn ensure_hf_cli(py_bin: &Path, st: &Style) -> Result<PathBuf> {
                 .arg(py_bin)
                 .arg("huggingface_hub"),
         )?;
-        if let Some(p) = venv_hf {
-            if p.is_file() {
+        if let Some(p) = venv_hf
+            && p.is_file() {
                 return Ok(p);
             }
-        }
     }
     bail!("Could not locate or install `hf` CLI. Install with: pip install huggingface_hub")
 }
@@ -558,8 +555,8 @@ fn check_and_download_models(
 
     let cache_dir = hf_hub_cache_dir();
     let needed_gb = if model_repo == ALT_MODEL_8P9_REPO { 10.5 } else { 7.0 };
-    if let Some(free) = free_disk_gb(&cache_dir) {
-        if free < needed_gb {
+    if let Some(free) = free_disk_gb(&cache_dir)
+        && free < needed_gb {
             st.err(
                 "E003",
                 &format!("Insufficient free disk space in {}", cache_dir.display()),
@@ -569,7 +566,6 @@ fn check_and_download_models(
             );
             bail!("Insufficient disk space ({free:.1} GiB free, {needed_gb:.1} GiB required)");
         }
-    }
 
     if args.dry_run {
         st.step(
@@ -674,17 +670,30 @@ fn log_file_path() -> PathBuf {
     home_dir().join("Library/Logs/inkling-m5.log")
 }
 
-fn write_launchd_plist(
-    bin_path: &Path,
-    py_path: &Path,
-    host: &str,
+struct LaunchdConfig<'a> {
+    bin_path: &'a Path,
+    py_path: &'a Path,
+    host: &'a str,
     port: u16,
-    model_repo: &str,
-    drafter_file: &str,
-    kv: &str,
-    effort: &str,
+    model_repo: &'a str,
+    drafter_file: &'a str,
+    kv: &'a str,
+    effort: &'a str,
     context: usize,
-) -> Result<PathBuf> {
+}
+
+fn write_launchd_plist(cfg: &LaunchdConfig<'_>) -> Result<PathBuf> {
+    let LaunchdConfig {
+        bin_path,
+        py_path,
+        host,
+        port,
+        model_repo,
+        drafter_file,
+        kv,
+        effort,
+        context,
+    } = cfg;
     let plist_path = launchd_plist_path();
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent)?;
@@ -972,15 +981,14 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
     let mut chosen_port = args.port;
     let mut reuse_existing_server = false;
     if !port_is_free(&args.host, chosen_port) {
-        if let Some(health) = probe_inkling_health(&args.host, chosen_port).await {
-            if health.get("engine").and_then(|v| v.as_str()) == Some("inkling-m5-rs") {
+        if let Some(health) = probe_inkling_health(&args.host, chosen_port).await
+            && health.get("engine").and_then(|v| v.as_str()) == Some("inkling-m5-rs") {
                 st.step(
                     "Detected",
                     &format!("Existing healthy inkling-m5-rs API already serving on {}:{}", args.host, chosen_port),
                 );
                 reuse_existing_server = true;
             }
-        }
         if !reuse_existing_server {
             let owner = lsof_port_owner(chosen_port).unwrap_or_else(|| "unknown process".to_string());
             let next_free = find_next_free_port(&args.host, chosen_port + 1);
@@ -1022,17 +1030,17 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
                     &format!("Would write LaunchAgent {}", launchd_plist_path().display()),
                 );
             } else {
-                let plist = write_launchd_plist(
-                    &bin_path,
-                    &py_bin,
-                    &args.host,
-                    chosen_port,
+                let plist = write_launchd_plist(&LaunchdConfig {
+                    bin_path: &bin_path,
+                    py_path: &py_bin,
+                    host: &args.host,
+                    port: chosen_port,
                     model_repo,
                     drafter_file,
-                    &kv,
-                    &args.effort,
-                    server_max_context,
-                )?;
+                    kv: &kv,
+                    effort: &args.effort,
+                    context: server_max_context,
+                })?;
                 st.step("Created", &format!("LaunchAgent {}", plist.display()));
                 service_running = bootstrap_launchd(&st, &plist);
                 if service_running {

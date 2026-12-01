@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,67 +128,134 @@ fn query_swap_mb() -> (f64, f64) {
     }
 }
 
-/// Read `NSProcessInfo.processInfo.thermalState` directly via Objective-C runtime FFI.
+#[cfg(target_os = "macos")]
+struct ThermalFfi {
+    process_info: usize,
+    sel_thermal_state: usize,
+    msg_send_long: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_long,
+}
+
+#[cfg(target_os = "macos")]
+static THERMAL_FFI: OnceLock<Option<ThermalFfi>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn init_thermal_ffi() -> Option<ThermalFfi> {
+    type ObjcGetClassFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type SelRegisterFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type ObjcMsgSendPtrFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type ObjcMsgSendLongFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_long;
+
+    unsafe {
+        let libobjc = libc::dlopen(c"/usr/lib/libobjc.A.dylib".as_ptr(), libc::RTLD_LAZY);
+        let foundation = libc::dlopen(
+            c"/System/Library/Frameworks/Foundation.framework/Foundation".as_ptr(),
+            libc::RTLD_LAZY,
+        );
+        if libobjc.is_null() || foundation.is_null() {
+            return None;
+        }
+        let get_class_sym = libc::dlsym(libobjc, c"objc_getClass".as_ptr());
+        let sel_reg_sym = libc::dlsym(libobjc, c"sel_registerName".as_ptr());
+        let msg_send_sym = libc::dlsym(libobjc, c"objc_msgSend".as_ptr());
+        if get_class_sym.is_null() || sel_reg_sym.is_null() || msg_send_sym.is_null() {
+            return None;
+        }
+        let get_class: ObjcGetClassFn = std::mem::transmute(get_class_sym);
+        let sel_reg: SelRegisterFn = std::mem::transmute(sel_reg_sym);
+        let msg_ptr: ObjcMsgSendPtrFn = std::mem::transmute(msg_send_sym);
+        let msg_long: ObjcMsgSendLongFn = std::mem::transmute(msg_send_sym);
+
+        let cls = get_class(c"NSProcessInfo".as_ptr());
+        if cls.is_null() {
+            return None;
+        }
+        let pi = msg_ptr(cls, sel_reg(c"processInfo".as_ptr()));
+        if pi.is_null() {
+            return None;
+        }
+        let sel_thermal = sel_reg(c"thermalState".as_ptr());
+        Some(ThermalFfi {
+            process_info: pi as usize,
+            sel_thermal_state: sel_thermal as usize,
+            msg_send_long: msg_long,
+        })
+    }
+}
+
+/// Read `NSProcessInfo.processInfo.thermalState` directly via cached Objective-C runtime FFI.
 pub fn query_thermal_state() -> (i64, String) {
     #[cfg(target_os = "macos")]
     {
-        type ObjcGetClassFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type SelRegisterFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type ObjcMsgSendPtrFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-        type ObjcMsgSendLongFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_long;
-
-        unsafe {
-            let libobjc = libc::dlopen(
-                b"/usr/lib/libobjc.A.dylib\0".as_ptr().cast(),
-                libc::RTLD_LAZY,
-            );
-            let foundation = libc::dlopen(
-                b"/System/Library/Frameworks/Foundation.framework/Foundation\0"
-                    .as_ptr()
-                    .cast(),
-                libc::RTLD_LAZY,
-            );
-            if !libobjc.is_null() && !foundation.is_null() {
-                let get_class: ObjcGetClassFn = std::mem::transmute(libc::dlsym(
-                    libobjc,
-                    b"objc_getClass\0".as_ptr().cast(),
-                ));
-                let sel_reg: SelRegisterFn = std::mem::transmute(libc::dlsym(
-                    libobjc,
-                    b"sel_registerName\0".as_ptr().cast(),
-                ));
-                let msg_ptr: ObjcMsgSendPtrFn = std::mem::transmute(libc::dlsym(
-                    libobjc,
-                    b"objc_msgSend\0".as_ptr().cast(),
-                ));
-                let msg_long: ObjcMsgSendLongFn = std::mem::transmute(libc::dlsym(
-                    libobjc,
-                    b"objc_msgSend\0".as_ptr().cast(),
-                ));
-
-                let cls = get_class(b"NSProcessInfo\0".as_ptr().cast());
-                if !cls.is_null() {
-                    let pi = msg_ptr(cls, sel_reg(b"processInfo\0".as_ptr().cast()));
-                    if !pi.is_null() {
-                        let code =
-                            msg_long(pi, sel_reg(b"thermalState\0".as_ptr().cast())) as i64;
-                        let label = match code {
-                            0 => "nominal",
-                            1 => "fair",
-                            2 => "serious",
-                            3 => "critical",
-                            _ => "unknown",
-                        };
-                        return (code, label.to_string());
-                    }
-                }
-            }
+        if let Some(ffi) = THERMAL_FFI.get_or_init(init_thermal_ffi) {
+            let code = unsafe {
+                (ffi.msg_send_long)(ffi.process_info as *mut c_void, ffi.sel_thermal_state as *mut c_void)
+            };
+            let label = match code {
+                0 => "nominal",
+                1 => "fair",
+                2 => "serious",
+                3 => "critical",
+                _ => "unknown",
+            };
+            return (code, label.to_string());
         }
     }
     (-1, "unknown".to_string())
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct VmStatistics64 {
+    free_count: u32,
+    active_count: u32,
+    inactive_count: u32,
+    wire_count: u32,
+    zero_fill_count: u64,
+    reactivations: u64,
+    pageins: u64,
+    pageouts: u64,
+    faults: u64,
+    cow_faults: u64,
+    lookups: u64,
+    hits: u64,
+    purges: u64,
+    purgeable_count: u32,
+    speculative_count: u32,
+    decompressions: u64,
+    compressions: u64,
+    swapins: u64,
+    swapouts: u64,
+    compressor_page_count: u32,
+    throttled_count: u32,
+    external_page_count: u32,
+    internal_page_count: u32,
+    total_uncompressed_pages_in_compressor: u64,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mach_host_self() -> u32;
+    fn host_statistics64(host_priv: u32, flavor: c_int, host_info_out: *mut c_int, host_info_out_cnt: *mut u32) -> c_int;
+}
+
 fn query_vmstat_swaps() -> (u64, u64) {
+    #[cfg(target_os = "macos")]
+    {
+        const HOST_VM_INFO64: c_int = 4;
+        let mut stats: VmStatistics64 = unsafe { std::mem::zeroed() };
+        let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<c_int>()) as u32;
+        let kr = unsafe {
+            host_statistics64(
+                mach_host_self(),
+                HOST_VM_INFO64,
+                (&mut stats as *mut VmStatistics64).cast::<c_int>(),
+                &mut count,
+            )
+        };
+        if kr == 0 {
+            return (stats.swapins, stats.swapouts);
+        }
+    }
     let Ok(out) = Command::new("vm_stat").output() else {
         return (0, 0);
     };

@@ -181,6 +181,7 @@ pub async fn run_chat_repl(
             tools: None,
             reasoning_effort: Some(effort.clone()),
             context_limit: None,
+            max_thinking_tokens: None,
             max_tokens,
             temperature: 0.0,
             top_p: 1.0,
@@ -197,6 +198,7 @@ pub async fn run_chat_repl(
 
         while let Some(ev) = rx.recv().await {
             match ev {
+                WorkerEvent::Meta { .. } => {}
                 WorkerEvent::Tokens(pairs) => {
                     for (tid, piece) in pairs {
                         if first_tok.is_none() {

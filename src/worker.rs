@@ -26,6 +26,7 @@ pub struct WorkerConfig {
     pub dspark_draft_len: usize,
     pub prefill_step: usize,
     pub reasoning_effort: String,
+    pub max_thinking_tokens: Option<usize>,
     pub no_warmup: bool,
 }
 
@@ -40,6 +41,12 @@ pub struct WorkerReady {
 
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
+    Meta {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        #[allow(dead_code)]
+        prompt_s: f64,
+    },
     Tokens(Vec<(i64, String)>),
     Done {
         finish_reason: String,
@@ -69,6 +76,8 @@ pub struct WorkerRequest {
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_thinking_tokens: Option<usize>,
     pub max_tokens: usize,
     pub temperature: f64,
     pub top_p: f64,
@@ -111,6 +120,9 @@ impl WorkerClient {
             .arg(cfg.prefill_step.to_string())
             .arg("--reasoning-effort")
             .arg(&cfg.reasoning_effort);
+        if let Some(mtt) = cfg.max_thinking_tokens {
+            cmd.arg("--max-thinking-tokens").arg(mtt.to_string());
+        }
         if cfg.no_warmup {
             cmd.arg("--no-warmup");
         }
@@ -140,6 +152,11 @@ impl WorkerClient {
                 if val.get("event").and_then(|v| v.as_str()) == Some("ready") {
                     break;
                 }
+            } else {
+                let trimmed = ready_line.trim();
+                if !trimmed.is_empty() {
+                    tracing::warn!("[worker-init] {trimmed}");
+                }
             }
         }
         let ready: WorkerReady =
@@ -165,17 +182,23 @@ impl WorkerClient {
                 };
                 let ev_name = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
                 let parsed = match ev_name {
+                    "meta" => Some(WorkerEvent::Meta {
+                        prompt_tokens: val.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                            as usize,
+                        cached_tokens: val.get("cached_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                            as usize,
+                        prompt_s: val.get("prompt_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    }),
                     "tokens" => {
                         let mut toks = Vec::new();
                         if let Some(arr) = val.get("tokens").and_then(|v| v.as_array()) {
                             for item in arr {
-                                if let Some(pair) = item.as_array() {
-                                    if pair.len() >= 2 {
+                                if let Some(pair) = item.as_array()
+                                    && pair.len() >= 2 {
                                         let tid = pair[0].as_i64().unwrap_or(0);
                                         let s = pair[1].as_str().unwrap_or("").to_string();
                                         toks.push((tid, s));
                                     }
-                                }
                             }
                         }
                         Some(WorkerEvent::Tokens(toks))
@@ -253,9 +276,11 @@ impl WorkerClient {
 
     pub async fn cancel(&self, rid: &str) {
         self.pending.lock().await.remove(rid);
-        let line = format!("{{\"id\":\"{rid}\",\"event\":\"cancel\"}}\n");
-        let mut w = self.writer.lock().await;
-        let _ = w.write_all(line.as_bytes()).await;
+        if let Ok(json_str) = serde_json::to_string(&serde_json::json!({"id": rid, "event": "cancel"})) {
+            let line = format!("{json_str}\n");
+            let mut w = self.writer.lock().await;
+            let _ = w.write_all(line.as_bytes()).await;
+        }
     }
 
     pub async fn shutdown(&self) {
