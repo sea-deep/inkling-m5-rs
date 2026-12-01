@@ -1,47 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="360" viewBox="0 0 860 360">
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="370" viewBox="0 0 920 370">
 <defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }</style></defs>
-<rect width="860" height="360" rx="12" fill="#0d1117" stroke="#30363d"/>
+<rect width="920" height="370" rx="12" fill="#0d1117" stroke="#30363d"/>
 <text x="24" y="34" fill="#f0f6fc" font-size="17" font-weight="700">Long-Context Decode Throughput Across Global KV Quantization (4K -&gt; 16K)</text>
 <text x="24" y="56" fill="#8b949e" font-size="12">q4 (4-bit RHT-128) achieves 100% needle recall and fastest 8K/16K decode at lowest RAM</text>
-<line x1="70" y1="304.0" x2="830" y2="304.0" stroke="#21262d" stroke-width="1"/>
-<text x="60" y="308.0" fill="#8b949e" font-size="11" text-anchor="end">0</text>
-<line x1="70" y1="249.5" x2="830" y2="249.5" stroke="#21262d" stroke-width="1"/>
-<text x="60" y="253.5" fill="#8b949e" font-size="11" text-anchor="end">6</text>
-<line x1="70" y1="195.0" x2="830" y2="195.0" stroke="#21262d" stroke-width="1"/>
-<text x="60" y="199.0" fill="#8b949e" font-size="11" text-anchor="end">13</text>
-<line x1="70" y1="140.5" x2="830" y2="140.5" stroke="#21262d" stroke-width="1"/>
-<text x="60" y="144.5" fill="#8b949e" font-size="11" text-anchor="end">20</text>
-<line x1="70" y1="86.0" x2="830" y2="86.0" stroke="#21262d" stroke-width="1"/>
-<text x="60" y="90.0" fill="#8b949e" font-size="11" text-anchor="end">26</text>
-<text x="18" y="195.0" fill="#8b949e" font-size="11" transform="rotate(-90 18 195.0)" text-anchor="middle">Decode (tok/s)</text>
-<text x="70.0" y="336" fill="#c9d1d9" font-size="11" text-anchor="middle">4K (4,099 tok)</text>
-<text x="450.0" y="336" fill="#c9d1d9" font-size="11" text-anchor="middle">8K (8,194 tok)</text>
-<text x="830.0" y="336" fill="#c9d1d9" font-size="11" text-anchor="middle">16K (16,387 tok)</text>
-<polyline fill="none" stroke="#3fb950" stroke-width="2.5" points="70.0,177.4 450.0,115.8 830.0,181.9"/>
-<circle cx="70.0" cy="177.4" r="4.5" fill="#3fb950" stroke="#0d1117" stroke-width="1.5"/>
-<text x="70.0" y="167.4" fill="#3fb950" font-size="11" font-weight="600" text-anchor="middle">15.1</text>
-<circle cx="450.0" cy="115.8" r="4.5" fill="#3fb950" stroke="#0d1117" stroke-width="1.5"/>
-<text x="450.0" y="105.8" fill="#3fb950" font-size="11" font-weight="600" text-anchor="middle">22.4</text>
-<circle cx="830.0" cy="181.9" r="4.5" fill="#3fb950" stroke="#0d1117" stroke-width="1.5"/>
-<text x="830.0" y="171.9" fill="#3fb950" font-size="11" font-weight="600" text-anchor="middle">14.6</text>
-<rect x="70" y="66" width="12" height="12" rx="3" fill="#3fb950"/>
-<text x="88" y="76" fill="#c9d1d9" font-size="11">q4 KV (4-bit RHT-128)</text>
-<polyline fill="none" stroke="#58a6ff" stroke-width="2.5" points="70.0,195.8 450.0,156.7 830.0,199.9"/>
-<circle cx="70.0" cy="195.8" r="4.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
-<text x="70.0" y="185.8" fill="#58a6ff" font-size="11" font-weight="600" text-anchor="middle">12.9</text>
-<circle cx="450.0" cy="156.7" r="4.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
-<text x="450.0" y="146.7" fill="#58a6ff" font-size="11" font-weight="600" text-anchor="middle">17.6</text>
-<circle cx="830.0" cy="199.9" r="4.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
-<text x="830.0" y="189.9" fill="#58a6ff" font-size="11" font-weight="600" text-anchor="middle">12.4</text>
-<rect x="240" y="66" width="12" height="12" rx="3" fill="#58a6ff"/>
-<text x="258" y="76" fill="#c9d1d9" font-size="11">fp8 KV (E4M3)</text>
-<polyline fill="none" stroke="#8b949e" stroke-width="2.5" points="70.0,184.8 450.0,156.5 830.0,216.8"/>
-<circle cx="70.0" cy="184.8" r="4.5" fill="#8b949e" stroke="#0d1117" stroke-width="1.5"/>
-<text x="70.0" y="174.8" fill="#8b949e" font-size="11" font-weight="600" text-anchor="middle">14.2</text>
-<circle cx="450.0" cy="156.5" r="4.5" fill="#8b949e" stroke="#0d1117" stroke-width="1.5"/>
-<text x="450.0" y="146.5" fill="#8b949e" font-size="11" font-weight="600" text-anchor="middle">17.6</text>
-<circle cx="830.0" cy="216.8" r="4.5" fill="#8b949e" stroke="#0d1117" stroke-width="1.5"/>
-<text x="830.0" y="206.8" fill="#8b949e" font-size="11" font-weight="600" text-anchor="middle">10.4</text>
-<rect x="410" y="66" width="12" height="12" rx="3" fill="#8b949e"/>
-<text x="428" y="76" fill="#c9d1d9" font-size="11">fp16 KV (baseline)</text>
+<line x1="78" y1="314.0" x2="842" y2="314.0" stroke="#21262d" stroke-width="1"/>
+<text x="68" y="318.0" fill="#8b949e" font-size="11" text-anchor="end">0</text>
+<line x1="78" y1="257.0" x2="842" y2="257.0" stroke="#21262d" stroke-width="1"/>
+<text x="68" y="261.0" fill="#8b949e" font-size="11" text-anchor="end">6</text>
+<line x1="78" y1="200.0" x2="842" y2="200.0" stroke="#21262d" stroke-width="1"/>
+<text x="68" y="204.0" fill="#8b949e" font-size="11" text-anchor="end">13</text>
+<line x1="78" y1="143.0" x2="842" y2="143.0" stroke="#21262d" stroke-width="1"/>
+<text x="68" y="147.0" fill="#8b949e" font-size="11" text-anchor="end">20</text>
+<line x1="78" y1="86.0" x2="842" y2="86.0" stroke="#21262d" stroke-width="1"/>
+<text x="68" y="90.0" fill="#8b949e" font-size="11" text-anchor="end">26</text>
+<text x="18" y="200.0" fill="#8b949e" font-size="11" transform="rotate(-90 18 200.0)" text-anchor="middle">Decode (tok/s)</text>
+<text x="78.0" y="346" fill="#c9d1d9" font-size="11" text-anchor="middle">4K (4,099 tok)</text>
+<text x="460.0" y="346" fill="#c9d1d9" font-size="11" text-anchor="middle">8K (8,194 tok)</text>
+<text x="842.0" y="346" fill="#c9d1d9" font-size="11" text-anchor="middle">16K (16,387 tok)</text>
+<polyline fill="none" stroke="#3fb950" stroke-width="2.5" points="78.0,181.6 460.0,117.1 842.0,186.3"/>
+<circle cx="78.0" cy="181.6" r="4.5" fill="#3fb950" stroke="#0d1117" stroke-width="1.5"/>
+<text x="78.0" y="171.6" fill="#3fb950" font-size="11" font-weight="600" text-anchor="middle">15.1</text>
+<circle cx="460.0" cy="117.1" r="4.5" fill="#3fb950" stroke="#0d1117" stroke-width="1.5"/>
+<text x="460.0" y="107.1" fill="#3fb950" font-size="11" font-weight="600" text-anchor="middle">22.4</text>
+<circle cx="842.0" cy="186.3" r="4.5" fill="#3fb950" stroke="#0d1117" stroke-width="1.5"/>
+<text x="842.0" y="176.3" fill="#3fb950" font-size="11" font-weight="600" text-anchor="middle">14.6</text>
+<rect x="78" y="66" width="12" height="12" rx="3" fill="#3fb950"/>
+<text x="96" y="76" fill="#c9d1d9" font-size="11">q4 KV (4-bit RHT-128)</text>
+<polyline fill="none" stroke="#58a6ff" stroke-width="2.5" points="78.0,200.8 460.0,159.9 842.0,205.1"/>
+<circle cx="78.0" cy="200.8" r="4.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
+<text x="78.0" y="190.8" fill="#58a6ff" font-size="11" font-weight="600" text-anchor="middle">12.9</text>
+<circle cx="460.0" cy="159.9" r="4.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
+<text x="460.0" y="149.9" fill="#58a6ff" font-size="11" font-weight="600" text-anchor="middle">17.6</text>
+<circle cx="842.0" cy="205.1" r="4.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
+<text x="842.0" y="195.1" fill="#58a6ff" font-size="11" font-weight="600" text-anchor="middle">12.4</text>
+<rect x="248" y="66" width="12" height="12" rx="3" fill="#58a6ff"/>
+<text x="266" y="76" fill="#c9d1d9" font-size="11">fp8 KV (E4M3)</text>
+<polyline fill="none" stroke="#8b949e" stroke-width="2.5" points="78.0,189.3 460.0,159.7 842.0,222.8"/>
+<circle cx="78.0" cy="189.3" r="4.5" fill="#8b949e" stroke="#0d1117" stroke-width="1.5"/>
+<text x="78.0" y="179.3" fill="#8b949e" font-size="11" font-weight="600" text-anchor="middle">14.2</text>
+<circle cx="460.0" cy="159.7" r="4.5" fill="#8b949e" stroke="#0d1117" stroke-width="1.5"/>
+<text x="460.0" y="149.7" fill="#8b949e" font-size="11" font-weight="600" text-anchor="middle">17.6</text>
+<circle cx="842.0" cy="222.8" r="4.5" fill="#8b949e" stroke="#0d1117" stroke-width="1.5"/>
+<text x="842.0" y="212.8" fill="#8b949e" font-size="11" font-weight="600" text-anchor="middle">10.4</text>
+<rect x="418" y="66" width="12" height="12" rx="3" fill="#8b949e"/>
+<text x="436" y="76" fill="#c9d1d9" font-size="11">fp16 KV (baseline)</text>
 </svg>

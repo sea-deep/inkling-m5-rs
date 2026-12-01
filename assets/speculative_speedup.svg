@@ -1,42 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="426" viewBox="0 0 860 426">
+<svg xmlns="http://www.w3.org/2000/svg" width="1051" height="426" viewBox="0 0 1051 426">
 <defs><style>
 text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
 </style></defs>
-<rect width="860" height="426" rx="12" fill="#0d1117" stroke="#30363d"/>
+<rect width="1051" height="426" rx="12" fill="#0d1117" stroke="#30363d"/>
 <text x="24" y="34" fill="#f0f6fc" font-size="17" font-weight="700">Inkling 2 Mini (5.4 GB) Speculative Decoding on Apple M5 MacBook Air (16 GB)</text>
 <text x="24" y="56" fill="#8b949e" font-size="12">4-bit distilled DSpark (mtp_4bit_5p4gb_v2) + M5 Metal 4 MPP kernels · zero swapouts</text>
-<line x1="235.0" y1="78" x2="235.0" y2="402" stroke="#21262d" stroke-width="1"/>
-<text x="235.0" y="418" fill="#8b949e" font-size="11" text-anchor="middle">0</text>
-<line x1="363.8" y1="78" x2="363.8" y2="402" stroke="#21262d" stroke-width="1"/>
-<text x="363.8" y="418" fill="#8b949e" font-size="11" text-anchor="middle">10</text>
-<line x1="492.5" y1="78" x2="492.5" y2="402" stroke="#21262d" stroke-width="1"/>
-<text x="492.5" y="418" fill="#8b949e" font-size="11" text-anchor="middle">21</text>
-<line x1="621.2" y1="78" x2="621.2" y2="402" stroke="#21262d" stroke-width="1"/>
-<text x="621.2" y="418" fill="#8b949e" font-size="11" text-anchor="middle">32</text>
-<line x1="750.0" y1="78" x2="750.0" y2="402" stroke="#21262d" stroke-width="1"/>
-<text x="750.0" y="418" fill="#8b949e" font-size="11" text-anchor="middle">42</text>
-<text x="223" y="102" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-6 (cool)</text>
-<rect x="235" y="86" width="445.6" height="24" rx="5" fill="#3fb950"/>
-<text x="688.6" y="102" fill="#f0f6fc" font-size="12" font-weight="600">36.34 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · 6.51 GB</tspan></text>
-<text x="223" y="140" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Adaptive + N-gram</text>
-<rect x="235" y="124" width="443.4" height="24" rx="5" fill="#58a6ff"/>
-<text x="686.4" y="140" fill="#f0f6fc" font-size="12" font-weight="600">36.16 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · 2.95 tok/chk</tspan></text>
-<text x="223" y="178" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Adaptive (6–8)</text>
-<rect x="235" y="162" width="443.0" height="24" rx="5" fill="#58a6ff"/>
-<text x="686.0" y="178" fill="#f0f6fc" font-size="12" font-weight="600">36.13 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · 2.95 tok/chk</tspan></text>
-<text x="223" y="216" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Tree 3-1 (fair)</text>
-<rect x="235" y="200" width="411.3" height="24" rx="5" fill="#a371f7"/>
-<text x="654.3" y="216" fill="#f0f6fc" font-size="12" font-weight="600">33.54 tok/s  <tspan fill="#8b949e" font-weight="400">2.44 tok/chk</tspan></text>
-<text x="223" y="254" fill="#c9d1d9" font-size="12" text-anchor="end">Serial Baseline (cool)</text>
-<rect x="235" y="238" width="392.7" height="24" rx="5" fill="#8b949e"/>
-<text x="635.7" y="254" fill="#f0f6fc" font-size="12" font-weight="600">32.03 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · no drafter</tspan></text>
-<text x="223" y="292" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-4 (fair therm)</text>
-<rect x="235" y="276" width="388.1" height="24" rx="5" fill="#d29922"/>
-<text x="631.1" y="292" fill="#f0f6fc" font-size="12" font-weight="600">31.65 tok/s  <tspan fill="#8b949e" font-weight="400">TRIM_BLEN=1 · thermalState=1</tspan></text>
-<text x="223" y="330" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-6 (fair therm)</text>
-<rect x="235" y="314" width="337.4" height="24" rx="5" fill="#d29922"/>
-<text x="580.4" y="330" fill="#f0f6fc" font-size="12" font-weight="600">27.52 tok/s  <tspan fill="#8b949e" font-weight="400">TRIM_BLEN=1 vs 24.38 untrimmed</tspan></text>
-<text x="223" y="368" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-8 (cool)</text>
-<rect x="235" y="352" width="373.1" height="24" rx="5" fill="#f85149"/>
-<text x="616.1" y="368" fill="#f0f6fc" font-size="12" font-weight="600">30.43 tok/s  <tspan fill="#8b949e" font-weight="400">verify=9 compute bottleneck</tspan></text>
+<line x1="230.0" y1="78" x2="230.0" y2="402" stroke="#21262d" stroke-width="1"/>
+<text x="230.0" y="418" fill="#8b949e" font-size="11" text-anchor="middle">0</text>
+<line x1="350.0" y1="78" x2="350.0" y2="402" stroke="#21262d" stroke-width="1"/>
+<text x="350.0" y="418" fill="#8b949e" font-size="11" text-anchor="middle">10</text>
+<line x1="470.0" y1="78" x2="470.0" y2="402" stroke="#21262d" stroke-width="1"/>
+<text x="470.0" y="418" fill="#8b949e" font-size="11" text-anchor="middle">21</text>
+<line x1="590.0" y1="78" x2="590.0" y2="402" stroke="#21262d" stroke-width="1"/>
+<text x="590.0" y="418" fill="#8b949e" font-size="11" text-anchor="middle">32</text>
+<line x1="710.0" y1="78" x2="710.0" y2="402" stroke="#21262d" stroke-width="1"/>
+<text x="710.0" y="418" fill="#8b949e" font-size="11" text-anchor="middle">42</text>
+<text x="218" y="102" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-6 (cool)</text>
+<rect x="230" y="86" width="415.3" height="24" rx="5" fill="#3fb950"/>
+<text x="653.3" y="102" fill="#f0f6fc" font-size="12" font-weight="600">36.34 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · 6.51 GB</tspan></text>
+<text x="218" y="140" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Adaptive + N-gram</text>
+<rect x="230" y="124" width="413.3" height="24" rx="5" fill="#58a6ff"/>
+<text x="651.3" y="140" fill="#f0f6fc" font-size="12" font-weight="600">36.16 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · 2.95 tok/chk</tspan></text>
+<text x="218" y="178" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Adaptive (6–8)</text>
+<rect x="230" y="162" width="412.9" height="24" rx="5" fill="#58a6ff"/>
+<text x="650.9" y="178" fill="#f0f6fc" font-size="12" font-weight="600">36.13 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · 2.95 tok/chk</tspan></text>
+<text x="218" y="216" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Tree 3-1 (fair)</text>
+<rect x="230" y="200" width="383.3" height="24" rx="5" fill="#a371f7"/>
+<text x="621.3" y="216" fill="#f0f6fc" font-size="12" font-weight="600">33.54 tok/s  <tspan fill="#8b949e" font-weight="400">2.44 tok/chk</tspan></text>
+<text x="218" y="254" fill="#c9d1d9" font-size="12" text-anchor="end">Serial Baseline (cool)</text>
+<rect x="230" y="238" width="366.1" height="24" rx="5" fill="#8b949e"/>
+<text x="604.1" y="254" fill="#f0f6fc" font-size="12" font-weight="600">32.03 tok/s  <tspan fill="#8b949e" font-weight="400">0 swapouts · no drafter</tspan></text>
+<text x="218" y="292" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-4 (fair therm)</text>
+<rect x="230" y="276" width="361.7" height="24" rx="5" fill="#d29922"/>
+<text x="599.7" y="292" fill="#f0f6fc" font-size="12" font-weight="600">31.65 tok/s  <tspan fill="#8b949e" font-weight="400">TRIM_BLEN=1 · thermalState=1</tspan></text>
+<text x="218" y="330" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-6 (fair therm)</text>
+<rect x="230" y="314" width="314.5" height="24" rx="5" fill="#d29922"/>
+<text x="552.5" y="330" fill="#f0f6fc" font-size="12" font-weight="600">27.52 tok/s  <tspan fill="#8b949e" font-weight="400">TRIM_BLEN=1 vs 24.38 untrimmed</tspan></text>
+<text x="218" y="368" fill="#c9d1d9" font-size="12" text-anchor="end">DSpark Fixed-8 (cool)</text>
+<rect x="230" y="352" width="347.8" height="24" rx="5" fill="#f85149"/>
+<text x="585.8" y="368" fill="#f0f6fc" font-size="12" font-weight="600">30.43 tok/s  <tspan fill="#8b949e" font-weight="400">verify=9 compute bottleneck</tspan></text>
 </svg>

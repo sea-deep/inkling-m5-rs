@@ -62,11 +62,17 @@ flowchart LR
 
 ## Measured Benchmarks & Visual Receipts
 
-All charts below are generated directly from recorded JSON receipts in [`bench/results/`](bench/results/) via [`scripts/generate_charts.py`](scripts/generate_charts.py) on an un-tweaked **MacBook Air M5 (`Mac17,3`, 16 GB unified memory, macOS 27.2.1, `iogpu.wired_limit_mb=0`)**.
+All graphs below render natively in GitHub Flavored Markdown via Mermaid **`xychart-beta`** (light/dark adaptive, zero text clipping) backed by exact JSON receipts in [`bench/results/`](bench/results/) on an un-tweaked **MacBook Air M5 (`Mac17,3`, 16 GB unified memory, macOS 27.2.1, `iogpu.wired_limit_mb=0`)**. Offline wide-margin SVG exports can also be generated into [`assets/`](assets/) via [`scripts/generate_charts.py`](scripts/generate_charts.py).
 
 ### 1. Rust (`inkling serve`) vs Python (`lamq serve`) Live API Throughput
 
-![Rust vs Python API Gateway](assets/rust_vs_python_api.svg)
+```mermaid
+xychart-beta horizontal
+    title "Live SSE Streaming Throughput (256 tokens, MacBook Air M5)"
+    x-axis ["Python HTTP (lamq serve)", "Rust Axum + UDS (AB)", "Rust Axum + UDS (warm_code_256)", "Rust Eval (merge_intervals)"]
+    y-axis "Decode Speed (tok/s)" 0 --> 35
+    bar [14.00, 27.62, 29.71, 30.03]
+```
 
 | Metric (256-token SSE coding/systems prompt, `fair (1)` thermal state) | Rust (`inkling serve`) | Python (`lamq serve`) |
 |---|---:|---:|
@@ -76,7 +82,13 @@ All charts below are generated directly from recorded JSON receipts in [`bench/r
 
 ### 2. Speculative Decoding (`DSpark` 4-Bit Drafter) vs Serial Baseline (`5.4GB`)
 
-![Speculative Speedup Chart](assets/speculative_speedup.svg)
+```mermaid
+xychart-beta horizontal
+    title "Speculative Decoding vs Serial Decode (5.4GB + mtp_4bit_5p4gb_v2)"
+    x-axis ["DSpark Fixed-6 (cool)", "DSpark Adaptive+Ngram", "DSpark Adaptive 6-8", "DSpark Tree 3-1 (fair)", "Serial Baseline (cool)", "DSpark Fixed-4 (hot fair)", "DSpark Fixed-8 (cool)", "DSpark Fixed-6 (hot fair)", "Cold Shader Compile"]
+    y-axis "Generation Speed (tok/s)" 0 --> 40
+    bar [36.34, 36.16, 36.13, 33.54, 32.03, 31.65, 30.43, 27.52, 23.45]
+```
 
 | Configuration (`5.4GB`, `LAMQ_GLOBAL_KV=fp16`) | TTFT (s) | Decode (tok/s) | Tokens / Check | Peak MLX (GB) | Swapins / Swapouts | Thermal State |
 |---|---:|---:|---:|---:|---:|---|
@@ -91,13 +103,28 @@ All charts below are generated directly from recorded JSON receipts in [`bench/r
 
 ### 3. The 16 GB Live Desktop Memory & Swap Wall (`5.4GB` vs `8.9GB`)
 
-![16 GB Memory and Swap Wall](assets/memory_swap_wall.svg)
+```mermaid
+xychart-beta horizontal
+    title "Peak MLX Memory on Active 16 GB Desktop (Lower = More Swap Headroom)"
+    x-axis ["5.4GB Short DSpark", "5.4GB 4K (q4 KV)", "5.4GB 16K (q4 KV)", "5.4GB 8K (q4 KV)", "8.9GB Short (cool)", "8.9GB 4K (fp8 thrash)"]
+    y-axis "Peak MLX GPU Memory (GB)" 0 --> 12
+    bar [6.51, 7.52, 7.76, 7.95, 10.00, 10.18]
+```
 
 Testing `8.9GB` on an actual working MacBook Air (`~6.8–7.9 GB` free physical RAM after macOS, Spotlight, browser, and editor buffers) revealed why "9 GB fits in 16 GB" estimates break under real workloads: wiring `8.834 GB` weights leaves virtually zero headroom for KV caches and Metal command buffers, triggering **387,675 swapins / 189,100 swapouts** and dropping 4K `fp8` warmup decode to **1.78 tok/s**. Switching to `5.4GB` (`5.336 GB` active) eliminates swapouts completely through 8K context.
 
 ### 4. Global KV Cache Quantization Across 4K, 8K, and 16K Contexts
 
-![KV Quantization Context Scaling](assets/kv_context_scaling.svg)
+```mermaid
+xychart-beta
+    title "Long-Context Decode Speed: q4 RHT-128 (top) vs fp8 vs fp16 (bottom)"
+    x-axis ["4K (4,099 tok)", "8K (8,194 tok)", "16K (16,387 tok)"]
+    y-axis "Decode Speed (tok/s)" 0 --> 25
+    line [15.10, 22.45, 14.56]
+    line [12.91, 17.57, 12.42]
+    line [14.22, 17.59, 10.40]
+```
+*Series order top-to-bottom at 8K/16K: **Line 1** `q4` 4-bit RHT-128 (`15.10 -> 22.45 -> 14.56 tok/s`, **0 swapouts** through 8K) · **Line 2** `fp8` E4M3 (`12.91 -> 17.57 -> 12.42`) · **Line 3** `fp16` (`14.22 -> 17.59 -> 10.40`).*
 
 | Global KV Mode | Context | Chunk | TTFT (s) | Prefill (tok/s) | Decode (tok/s) | MLX Peak (GB) | Swapins / Swapouts | 100% Needle (`DELTA-9173`) |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -116,13 +143,33 @@ Because Inkling 2 Mini uses a **5:1 hybrid attention ratio** (20 local `1024`-to
 
 ### 5. Prefill Chunk Optimization (Why `--prefill-chunk -1` Hurts on 16 GB)
 
-![Prefill Chunk Sweep](assets/prefill_chunk_sweep.svg)
+```mermaid
+xychart-beta
+    title "4K Prefill Chunk Sweep: Prefill tok/s (Bars) vs Decode tok/s"
+    x-axis ["chunk 256 (0 swap)", "chunk 512 (0 swap)", "chunk 1024 (50K swap)", "auto -1 (52K swap)"]
+    y-axis "Prefill Speed (tok/s)" 0 --> 260
+    bar [210.9, 238.4, 215.9, 176.6]
+```
+
+| `--prefill-chunk` | TTFT (s) | Prefill (tok/s) | Decode (tok/s) | MLX Peak (GB) | Swapins / Swapouts |
+|---:|---:|---:|---:|---:|---:|
+| `256` | 19.44 | 210.9 | **23.74** | **7.563** | 1,961 / **0** |
+| **`512`** | **17.20** | **238.4** | 21.02 | 7.919 | 161 / **0** |
+| `1024` | 18.99 | 215.9 | 16.94 | 8.245 | 32,489 / 50,296 |
+| `-1` (auto) | 23.27 | 176.6 | 10.71 | 9.110 | 28,802 / 52,076 |
 
 `lamq`'s automatic chunk heuristic (`-1`) sizes intermediate Metal prefill buffers for larger unified memory pools, peaking at **9.110 GB** on 4K context (`52,076` swapouts, `10.71 tok/s` decode). Explicitly setting **`--prefill-step 512`** (serving default) or **`256`** hits **238.4 tok/s** M5 MPP prefill with **0 swapouts** and **`7.56–7.92 GB`** peak memory.
 
 ### 6. Fanless Thermal Equilibrium & Coding Accuracy (`8 × 384` Sustained)
 
-![Fanless Thermal Throttling Curve](assets/sustained_thermal.svg)
+```mermaid
+xychart-beta
+    title "Fanless MacBook Air M5 Sustained Decode (8 x 384 Tokens, thermalState = fair)"
+    x-axis ["Turn 1", "Turn 2", "Turn 3", "Turn 4", "Turn 5", "Turn 6", "Turn 7", "Turn 8"]
+    y-axis "Decode Speed (tok/s)" 0 --> 18
+    bar [13.29, 13.76, 14.28, 12.05, 12.69, 11.74, 12.23, 12.02]
+    line [13.29, 13.76, 14.28, 12.05, 12.69, 11.74, 12.23, 12.02]
+```
 
 Under 30+ minutes of cumulative heat soak with macOS `NSProcessInfo.thermalState = fair (1)`:
 - **Peak MLX memory stays pinned at `6.471 GB`** after turn 1, with **`0` swapouts on 7 of 8 turns**.

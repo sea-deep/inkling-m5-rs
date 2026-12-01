@@ -28,10 +28,19 @@ def svg_hbar_chart(
     max_val: float,
     out_path: Path,
 ) -> None:
-    w, pad_l, pad_r, top = 860, 235, 110, 86
+    max_lbl_px = max((len(lbl) for lbl, _, _, _ in rows), default=12) * 7.2 + 32
+    max_val_px = max(
+        (len(f"{val:.2f} {unit}  {note}") for _, val, _, note in rows),
+        default=16,
+    ) * 7.1 + 36
+    pad_l = max(230, int(max_lbl_px))
+    pad_r = max(240, int(max_val_px))
+    plot_w = 480
+    w = max(920, pad_l + plot_w + pad_r)
+    plot_w = w - pad_l - pad_r
+    top = 86
     row_h, bar_h = 38, 24
     h = top + len(rows) * row_h + 36
-    plot_w = w - pad_l - pad_r
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
@@ -69,8 +78,8 @@ def svg_line_chart(
     y_max: float,
     out_path: Path,
 ) -> None:
-    w, h = 860, 360
-    pad_l, pad_r, pad_t, pad_b = 70, 30, 86, 56
+    w, h = 920, 370
+    pad_l, pad_r, pad_t, pad_b = 78, 78, 86, 56
     pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
 
     lines = [
