@@ -1,8 +1,8 @@
-# `inkling-m5-rs` — High-Throughput Rust Runtime & OpenCode Harness for Inkling 2 Mini on 16 GB Apple Silicon (M5)
+# `inkling-m5-rs` — High-Throughput Rust Runtime & Pi Coding Harness for Inkling 2 Mini on 16 GB Apple Silicon (M5)
 
 **36.34 tok/s short-context · 31.65 tok/s fanless sustained · 22.45 tok/s at 8K with 0 swapouts · 100% 16K needle recall**
 
-A native Rust (`axum` + `tokio`) OpenAI & Anthropic API server, macOS hardware telemetry probe, fail-safe interactive installer, OpenCode (`GUI`/`TUI`) configurator, and reproducible benchmark suite for **Thinking Machines Lab's `Inkling-2-Mini`** quantized with **`LookAtMyQuant` M5 Metal 4 (`mpp::tensor_ops::matmul2d`) Neural Accelerators** and a distilled **4-bit `DSpark` MTP speculative drafter**.
+A native Rust (`axum` + `tokio`) OpenAI & Anthropic API server, macOS hardware telemetry probe, fail-safe interactive installer, **Pi (`@earendil-works/pi-coding-agent`)** configurator, and reproducible benchmark suite for **Thinking Machines Lab's `Inkling-2-Mini`** quantized with **`LookAtMyQuant` M5 Metal 4 (`mpp::tensor_ops::matmul2d`) Neural Accelerators** and a distilled **4-bit `DSpark` MTP speculative drafter**.
 
 Designed specifically around the thermal and memory boundaries of a **fanless 16 GB MacBook Air M5** (`Mac17,3`), without touching `sudo sysctl iogpu.wired_limit_mb` or closing your desktop apps.
 
@@ -16,10 +16,9 @@ cd inkling-m5-rs
 ./install.sh
 ```
 
-`./install.sh` checks for Rosetta 2, builds the optimized ARM64 Rust release binary, repairs or reuses your ARM64 `.venv` (`uv` + `lookatmyquant`), verifies or downloads the `5.4GB` model + `mtp_4bit_5p4gb_v2.safetensors` drafter in `~/.cache/huggingface/hub`, resolves port collisions automatically, sets up a macOS `launchd` background service if desired, and asks interactively:
+`./install.sh` checks for Rosetta 2, builds the optimized ARM64 Rust release binary, repairs or reuses your ARM64 `.venv` (`uv` + `lookatmyquant`), verifies or downloads the `5.4GB` model + `mtp_4bit_5p4gb_v2.safetensors` drafter in `~/.cache/huggingface/hub`, resolves port collisions automatically, installs a macOS `launchd` background service if desired, and installs/wires **Pi** (`inkling pi`) with switchable `16K`, `32K`, `64K`, and `128K` context profiles.
 
-> **Do you want to use the GUI or the TUI for OpenCode?**
-> `[1] TUI` (`opencode`) · `[2] GUI` (`/Applications/OpenCode.app`) · `[3] Both` · `[4] Skip`
+> **Why Pi instead of heavy IDE harnesses?** Mainstream harnesses dump ~24,000 tokens of built-in tool schemas and skill descriptions on Turn 1 (~2–3 minutes just to prefill on a 16 GB laptop). **Pi** uses a ~1,000-token system prompt and 4 core coding tools (`read`, `bash`, `edit`, `write`), yielding fast first-token latency and multi-turn prefix caching on Apple M5.
 
 ---
 
@@ -30,9 +29,8 @@ Apple MLX does not currently expose a first-class native Rust binding with Metal
 ```mermaid
 flowchart LR
   subgraph Clients["Local Agents & Clients"]
-    OC_TUI["OpenCode TUI<br/>(opencode CLI)"]
-    OC_GUI["OpenCode Desktop GUI<br/>(/Applications/OpenCode.app)"]
-    CC["Claude Code / SDKs<br/>(/v1/messages, /v1/responses)"]
+    PI["Pi Coding Agent<br/>(~1K-token harness · inkling pi)"]
+    SDK["OpenAI / Anthropic SDKs<br/>(/v1/chat/completions, /v1/messages)"]
     CLI["inkling chat / bench"]
   end
 
@@ -212,7 +210,7 @@ Under 30+ minutes of cumulative heat soak with macOS `NSProcessInfo.thermalState
 
 ---
 
-## Fail-Safe Interactive Installer & OpenCode Setup
+## Fail-Safe Interactive Installer & Pi Harness Setup
 
 Both `./install.sh` (zero prerequisites) and `inkling install` are engineered like `rustc` diagnostics—detecting system faults upfront, explaining them with `error[E00xx]` / `note:` / `help:`, backing up configs atomically, and never failing mid-flight:
 
@@ -220,16 +218,16 @@ Both `./install.sh` (zero prerequisites) and `inkling install` are engineered li
 - **Hardware & Thermal Preflight:** Adapts cleanly across M5 (Metal 4 MPP), M1–M4 (standard MLX Metal fallback), 16 GB (defaults to `5.4GB` + `q4` KV), and 24+ GB (`8.9GB` option).
 - **Disk & Cache Intelligence:** Checks `statvfs` free GiB before downloading; reuses completed HF snapshots cleanly even when stale `.incomplete` blobs exist.
 - **Port Collision Auto-Resolution:** Probes TCP bind availability + `lsof` owner; reuses an already-healthy `inkling-m5-rs` instance or selects the next open port automatically.
-- **OpenCode (`GUI` vs `TUI`) Deep Merge:** Asks whether you want **TUI**, **GUI**, **Both**, or **Skip**; backs up `~/.config/opencode/opencode.json` before atomically merging `providers["inkling-local"]` (with switchable **`16K` / `32K` / `64K` / `128K`** model tiers) using the verified OpenCode v2 schema (`https://opencode.ai/config.json`) while keeping existing `mcp` servers intact; validates via `opencode models --standalone`; reloads live OpenCode background service.
-- **Multi-Context Profiles (`16k`, `32k`, `64k`, `128k`):** `PagedInklingPool` allocates Q4 KV blocks lazily per token, so serving up to `128K` costs zero idle RAM while letting OpenCode / OpenAI clients pick `inkling-2-mini-16k`, `-32k`, `-64k`, or `-128k` on demand.
+- **Pi Harness Auto-Config:** Installs `@earendil-works/pi-coding-agent` (`pi`) if missing and atomically merges `providers["inkling-local"]` into `~/.pi/agent/models.json` with backup and compatibility flags (`supportsDeveloperRole: false`, `thinkingFormat: "reasoning_effort"`).
+- **Multi-Context Profiles (`16k`, `32k`, `64k`, `128k`):** `PagedInklingPool` allocates Q4 KV blocks lazily per token, so serving up to `128K` costs zero idle RAM while letting Pi `/model` (`Ctrl+P`) or OpenAI clients pick `inkling-2-mini-16k`, `-32k`, `-64k`, or `-128k` on demand.
 
 ### CLI Commands
 
 ```bash
-# 1. Interactive fail-safe setup + context preset (16K/32K/64K/128K) + OpenCode GUI/TUI wizard
+# 1. Interactive fail-safe setup + context preset (16K/32K/64K/128K) + Pi harness
 inkling install
 inkling install --dry-run
-inkling install --yes --context 64k --mode both
+inkling install --yes --context 64k
 
 # 2. Check Apple M5 hardware, Metal 4 MPP, swap, thermalState, and HF paths
 inkling doctor
@@ -240,10 +238,7 @@ inkling serve --port 8080 --context 64k --kv q4 --prefill-step 256 --dspark-draf
 # 4. Launch Pi (~1K-token harness built for small/local models)
 inkling pi --dir ~/code/my-project
 
-# 5. Launch Claude Code directly against your local M5 Anthropic API
-inkling claude --dir ~/code/my-project
-
-# 6. Interactive terminal REPL (automatically reuses running daemon to avoid double RAM)
+# 5. Interactive terminal REPL (automatically reuses running daemon to avoid double RAM)
 inkling chat
 
 # 6. Reproducible API + coding/logic eval benchmark
@@ -256,7 +251,7 @@ inkling service stop
 inkling service start
 ```
 
-### API Examples (`curl`, OpenCode, Claude Code)
+### API Examples (`curl`, Pi, SDKs)
 
 **OpenAI Chat Completions (`/v1/chat/completions`):**
 ```bash
@@ -270,9 +265,13 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-**Anthropic Messages API (`/v1/messages`, compatible with Claude Code):**
+**Anthropic Messages API (`/v1/messages`):**
 ```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local claude
+curl http://127.0.0.1:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: local" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"inkling-2-mini","max_tokens":512,"messages":[{"role":"user","content":"Explain M5 MPP."}]}'
 ```
 
 **OpenAI Responses API (`/v1/responses`):**
@@ -287,7 +286,7 @@ curl http://127.0.0.1:8080/v1/responses \
 ## Reproducing Charts & Benchmarks
 
 ```bash
-# Re-run unit tests (token FSM, Darwin FFI telemetry, OpenCode JSON merge, port prober)
+# Re-run unit tests (token FSM, Darwin FFI telemetry, Pi models.json merge, port prober)
 cargo test
 
 # Run live Rust API + coding/logic benchmark against a running server or auto-spawned worker

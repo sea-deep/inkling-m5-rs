@@ -85,15 +85,13 @@ enum Cmd {
     },
     /// Verify Apple M5 hardware, HF global cache, Python MLX environment, and thermal/swap state
     Doctor,
-    /// Interactive fail-safe installer: downloads weights, builds API service, and wires OpenCode (GUI/TUI)
+    /// Interactive fail-safe installer: downloads weights, builds API service, and wires Pi coding harness
     Install(install::InstallArgs),
     /// Manage the macOS LaunchAgent background API server (`dev.inkling.m5`)
     Service {
         #[command(subcommand)]
         cmd: install::ServiceCmd,
     },
-    /// Launch Claude Code wired cleanly to the local Inkling M5 Anthropic API
-    Claude(install::ClaudeArgs),
     /// Launch Pi (`@earendil-works/pi-coding-agent`), the ultra-lean ~1K-token harness ideal for local models
     Pi(install::PiArgs),
 }
@@ -135,7 +133,6 @@ async fn main() -> Result<()> {
         }
         Cmd::Install(args) => install::run_install(args).await,
         Cmd::Service { cmd } => install::run_service(cmd).await,
-        Cmd::Claude(args) => install::run_claude(args).await,
         Cmd::Pi(args) => install::run_pi(args).await,
         Cmd::Serve {
             host,

@@ -21,9 +21,9 @@ This project builds on and integrates the following open-source projects and mod
    - License: MIT License
    - URL: https://github.com/ml-explore/mlx
 
-4. OpenCode Harness Integration (TUI & Desktop GUI)
-   - URL: https://opencode.ai
-   - Config Schema: https://opencode.ai/config.json
+4. Pi Coding Agent Harness (~1K-token local coding harness)
+   - Packages: @earendil-works/pi-coding-agent / @mariozechner/pi-coding-agent (MIT)
+   - URL: https://github.com/badlogic/pi-mono
 
 5. Ecosystem Benchmarks & Comparative Research References
    - oMLX (jundot/omlx, Apache-2.0): https://github.com/jundot/omlx

@@ -20,14 +20,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const LAUNCHD_LABEL: &str = "dev.inkling.m5";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum OpenCodeMode {
-    Tui,
-    Gui,
-    Both,
-    Skip,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ModelVariant {
     Auto,
     #[value(name = "5.4gb")]
@@ -41,9 +33,9 @@ pub struct InstallArgs {
     /// Accept all smart defaults without prompting interactively
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// OpenCode harness interface preference (tui, gui, both, skip)
-    #[arg(long, value_enum)]
-    pub mode: Option<OpenCodeMode>,
+    /// Skip Pi harness installation/configuration
+    #[arg(long)]
+    pub no_pi: bool,
     /// Preferred HTTP API bind host
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
@@ -828,296 +820,11 @@ pub fn parse_context_spec(raw: &str) -> Result<usize> {
     Ok(val)
 }
 
-fn build_opencode_model_entry(display_name: &str, context: usize) -> Value {
-    json!({
-        "name": display_name,
-        "capabilities": {
-            "tools": true,
-            "temperature": true,
-            "input": ["text"],
-            "output": ["text"],
-            "reasoning": {
-                "supported": true,
-                "toggle": true,
-                "effort": ["none", "minimal", "low", "medium", "high"]
-            }
-        },
-        "limit": {
-            "context": context,
-            "output": 4096
-        },
-        "cost": {
-            "input": 0,
-            "output": 0
-        }
-    })
-}
-
-/// Pure function to safely merge `inkling-local` (with 16K/32K/64K/128K tiers) into OpenCode v2 config without dropping MCP servers.
-pub fn merge_opencode_config(
-    existing_json: Option<&str>,
-    base_url: &str,
-    model_id: &str,
-    context: usize,
-    set_as_default_model: bool,
-) -> Result<String> {
-    let mut root: Map<String, Value> = match existing_json {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Value>(raw)
-            .context("Existing opencode.json is not strict JSON")?
-            .as_object()
-            .cloned()
-            .context("Existing opencode.json root is not an object")?,
-        _ => Map::new(),
-    };
-
-    root.entry("$schema".to_string())
-        .or_insert_with(|| Value::String("https://opencode.ai/config.json".to_string()));
-
-    let providers_val = root
-        .entry("providers".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !providers_val.is_object() {
-        *providers_val = Value::Object(Map::new());
-    }
-    let providers_map = providers_val.as_object_mut().expect("object checked");
-
-    let mut models_map = Map::new();
-    models_map.insert(
-        model_id.to_string(),
-        build_opencode_model_entry(&format!("Inkling 2 Mini M5 ({}K default)", context / 1024), context),
-    );
-    for (suffix, ctx_len, label) in [
-        ("16k", 16384usize, "Inkling 2 Mini M5 (16K · fast/0-swap)"),
-        ("32k", 32768usize, "Inkling 2 Mini M5 (32K · balanced)"),
-        ("64k", 65536usize, "Inkling 2 Mini M5 (64K · agents)"),
-        ("128k", 131072usize, "Inkling 2 Mini M5 (128K · experimental max)"),
-    ] {
-        models_map.insert(
-            format!("{model_id}-{suffix}"),
-            build_opencode_model_entry(label, ctx_len),
-        );
-    }
-
-    providers_map.insert(
-        "inkling-local".to_string(),
-        json!({
-            "name": "Inkling 2 Mini (Apple M5 MLX)",
-            "package": "@ai-sdk/openai-compatible",
-            "settings": {
-                "baseURL": base_url,
-                "apiKey": "inkling-local",
-                "timeout": false,
-                "chunkTimeout": false
-            },
-            "compatibility": {
-                "reasoningField": "reasoning_content",
-                "supportsPromptCacheKey": true,
-                "streamUsage": true
-            },
-            "models": Value::Object(models_map)
-        }),
-    );
-
-    if set_as_default_model || !root.contains_key("model") {
-        root.insert(
-            "model".to_string(),
-            Value::String(format!("inkling-local/{model_id}")),
-        );
-    }
-
-    Ok(serde_json::to_string_pretty(&Value::Object(root))? + "\n")
-}
-
-fn find_opencode_desktop() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("/Applications/OpenCode.app"),
-        home_dir().join("Applications/OpenCode.app"),
-    ];
-    candidates.into_iter().find(|p| p.exists())
-}
-
-fn setup_opencode_harness(
-    st: &Style,
-    base_url: &str,
-    model_id: &str,
-    context: usize,
-    args: &InstallArgs,
-) -> Result<Option<OpenCodeMode>> {
-    let oc_cli = which_bin("opencode").or_else(|| {
-        let p = home_dir().join(".opencode/bin/opencode");
-        p.is_file().then_some(p)
-    });
-    let oc_gui = find_opencode_desktop();
-
-    println!(
-        "\n  {} Detected OpenCode CLI (TUI): {}",
-        st.paint("36", "info:"),
-        oc_cli
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not installed".to_string())
-    );
-    println!(
-        "  {} Detected OpenCode Desktop (GUI): {}",
-        st.paint("36", "info:"),
-        oc_gui
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not installed".to_string())
-    );
-
-    let mode = if let Some(m) = args.mode {
-        m
-    } else {
-        let idx = ask_choice(
-            st,
-            "Do you want to use the GUI or the TUI for OpenCode?",
-            &[
-                ("TUI", "Terminal UI (`opencode`) — fast, SSH/tmux friendly, direct CLI control"),
-                ("GUI", "Desktop app (`/Applications/OpenCode.app`) — graphical macOS workspace"),
-                ("Both", "Configure shared `~/.config/opencode/opencode.json` for BOTH GUI & TUI"),
-                ("Skip", "Leave OpenCode untouched for now"),
-            ],
-            if oc_cli.is_some() { 0 } else if oc_gui.is_some() { 1 } else { 2 },
-            args.yes,
-        );
-        match idx {
-            0 => OpenCodeMode::Tui,
-            1 => OpenCodeMode::Gui,
-            2 => OpenCodeMode::Both,
-            _ => OpenCodeMode::Skip,
-        }
-    };
-
-    if mode == OpenCodeMode::Skip {
-        st.step("Skipped", "OpenCode harness configuration skipped");
-        return Ok(None);
-    }
-
-    // Install missing OpenCode binary gracefully if requested
-    if matches!(mode, OpenCodeMode::Tui | OpenCodeMode::Both) && oc_cli.is_none() {
-        st.warn(
-            "W030",
-            "OpenCode CLI (`opencode`) is not installed yet",
-            "PATH",
-            "Writing ~/.config/opencode/opencode.json still works, and `opencode` can be installed right now.",
-            "Install via Homebrew (`brew install opencode`) or official script (`https://opencode.ai`).",
-        );
-        if !args.dry_run && ask_yes_no(st, "Install `opencode` via Homebrew now?", true, args.yes) {
-            if let Some(brew) = which_bin("brew") {
-                if let Err(e) = run_cmd_status(Command::new(brew).args(["install", "opencode"])) {
-                    st.warn(
-                        "W031",
-                        "Could not auto-install opencode via brew",
-                        "brew install opencode",
-                        &e.to_string(),
-                        "Config file will still be written so `opencode` works as soon as you install it.",
-                    );
-                }
-            }
-        }
-    }
-    if matches!(mode, OpenCodeMode::Gui | OpenCodeMode::Both) && oc_gui.is_none() {
-        st.warn(
-            "W032",
-            "OpenCode Desktop GUI app was not found in /Applications",
-            "/Applications/OpenCode.app",
-            "OpenCode CLI and GUI share the same ~/.config/opencode/opencode.json configuration.",
-            "Install OpenCode Desktop from https://opencode.ai/download — it will automatically pick up `inkling-local`.",
-        );
-    }
-
-    let cfg_dir = home_dir().join(".config/opencode");
-    let cfg_path = cfg_dir.join("opencode.json");
-    let existing_raw = fs::read_to_string(&cfg_path).ok();
-
-    // Check if another default model already exists so we never hijack silently
-    let existing_model = existing_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
-    let set_default = match existing_model {
-        Some(ref cur) if !cur.starts_with("inkling-local/") => ask_yes_no(
-            st,
-            &format!("Replace existing OpenCode default model (`{cur}`) with `inkling-local/{model_id}`?"),
-            true,
-            args.yes,
-        ),
-        _ => true,
-    };
-
-    let merged = match merge_opencode_config(
-        existing_raw.as_deref(),
-        base_url,
-        model_id,
-        context,
-        set_default,
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            // Fail-safe recovery if existing file is corrupted or JSONC with comments
-            let backup = cfg_dir.join(format!("opencode.json.inkling-backup-{}", epoch_secs()));
-            if !args.dry_run && existing_raw.is_some() {
-                let _ = fs::copy(&cfg_path, &backup);
-            }
-            st.warn(
-                "W033",
-                "Existing opencode.json had non-standard syntax; preserved backup safely",
-                &cfg_path.display().to_string(),
-                &e.to_string(),
-                &format!("Backup saved to {}; generating a clean valid config.", backup.display()),
-            );
-            merge_opencode_config(None, base_url, model_id, context, true)?
-        }
-    };
-
-    if args.dry_run {
-        st.step(
-            "DryRun",
-            &format!("Would back up and update {}", cfg_path.display()),
-        );
-        return Ok(Some(mode));
-    }
-
-    fs::create_dir_all(&cfg_dir)?;
-    if cfg_path.exists() {
-        let backup = cfg_dir.join(format!("opencode.json.inkling-backup-{}", epoch_secs()));
-        fs::copy(&cfg_path, &backup)
-            .with_context(|| format!("Failed backing up {}", cfg_path.display()))?;
-    }
-    let tmp_path = cfg_dir.join(format!("opencode.json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, merged.as_bytes())?;
-    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp_path, &cfg_path)?;
-    st.step(
-        "Configured",
-        &format!("Added `inkling-local/{model_id}` to {}", cfg_path.display()),
-    );
-
-    if let Some(oc) = which_bin("opencode").or_else(|| {
-        let p = home_dir().join(".opencode/bin/opencode");
-        p.is_file().then_some(p)
-    }) {
-        let check = Command::new(&oc)
-            .args(["models", "--standalone"])
-            .output();
-        if let Ok(o) = check {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            if txt.contains(&format!("inkling-local/{model_id}")) {
-                st.step("Validated", "OpenCode schema check passed (`inkling-local/inkling-2-mini`)");
-            }
-        }
-        let _ = Command::new(&oc).args(["reload"]).output();
-    }
-
-    Ok(Some(mode))
-}
-
 pub async fn run_install(args: InstallArgs) -> Result<()> {
     let st = Style::detect();
     st.banner(
         "Inkling 2 Mini (Apple Silicon) Interactive Installer",
-        "Zero-guesswork setup for MLX Metal 4 + Rust API + OpenCode (GUI/TUI)",
+        "Zero-guesswork setup for MLX Metal 4 + Rust API + Pi Coding Harness",
     );
 
     // 1. Architecture / Rosetta check
@@ -1221,9 +928,9 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
         };
         let pick = ask_choice(
             &st,
-            "Select default context window preset (OpenCode/API also exposes all 16K/32K/64K/128K variants):",
+            "Select default context window preset (Pi /model switcher also exposes 16K/32K/64K/128K):",
             &[
-                ("64K", "65,536 tokens — fits Claude Code (24K tools) & OpenCode; lazy Q4 KV pool"),
+                ("64K", "65,536 tokens — generous coding room with lazy Q4 KV pool"),
                 ("32K", "32,768 tokens — balanced multi-file coding on 16 GB"),
                 ("16K", "16,384 tokens — fastest turnaround & guaranteed 0 swapouts through 8K"),
                 ("128K", "131,072 tokens — experimental max window (lazy KV; swap rises past ~20K)"),
@@ -1335,75 +1042,80 @@ pub async fn run_install(args: InstallArgs) -> Result<()> {
         }
     }
 
-    // 7. Pi (~1K-token local harness) & OpenCode (GUI vs TUI) harness setup
-    if which_bin("pi").is_some() {
-        if args.dry_run {
-            st.step("DryRun", "Would update ~/.pi/agent/models.json for Pi coding agent");
-        } else {
-            let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
-        }
-    } else if !args.dry_run
-        && which_bin("npm").is_some()
-        && ask_yes_no(
+    // 7. Pi (~1K-token harness built for tiny/local models)
+    let mut pi_ready = which_bin("pi").is_some();
+    if !args.no_pi {
+        if pi_ready {
+            if args.dry_run {
+                st.step("DryRun", "Would update ~/.pi/agent/models.json for Pi coding agent");
+            } else {
+                let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
+            }
+        } else if ask_yes_no(
             &st,
-            "Install Pi (`@earendil-works/pi-coding-agent`, ~1K-token ultra-lean harness ideal for 16 GB local models)?",
+            "Install Pi (`@earendil-works/pi-coding-agent`, ~1K-token harness ideal for 16 GB local models)?",
             true,
             args.yes,
-        )
-    {
-        if let Some(npm) = which_bin("npm") {
-            let _ = run_cmd_status(Command::new(npm).args(["install", "-g", "@earendil-works/pi-coding-agent"]));
-            let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
+        ) {
+            if args.dry_run {
+                st.step("DryRun", "Would install `@earendil-works/pi-coding-agent` via npm and write ~/.pi/agent/models.json");
+            } else if let Some(npm) = which_bin("npm") {
+                match run_cmd_status(Command::new(npm).args(["install", "-g", "@earendil-works/pi-coding-agent"])) {
+                    Ok(()) => {
+                        let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
+                        pi_ready = true;
+                    }
+                    Err(e) => {
+                        st.warn(
+                            "W040",
+                            "Could not auto-install Pi via npm",
+                            "npm install -g @earendil-works/pi-coding-agent",
+                            &e.to_string(),
+                            "Writing ~/.pi/agent/models.json anyway so `inkling pi` works as soon as you install Pi.",
+                        );
+                        let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
+                    }
+                }
+            } else {
+                st.warn(
+                    "W041",
+                    "`npm` not found; skipping Pi binary install",
+                    "which npm",
+                    "Install Node.js (`brew install node`), then run `npm install -g @earendil-works/pi-coding-agent`.",
+                    "Writing ~/.pi/agent/models.json now so Pi works immediately once installed.",
+                );
+                let _ = ensure_pi_configured(&st, &base_url, model_id, rec_context)?;
+            }
         }
     }
-    let chosen_mode = setup_opencode_harness(&st, &base_url, model_id, rec_context, &args)?;
 
-    // 8. Final summary & launch intuition
+    // 8. Final summary & launch
     st.banner("Setup Complete", "Everything is verified and ready.");
     println!("  API Endpoint : {base_url}");
-    println!("  Anthropic    : http://{}:{chosen_port}/v1/messages", args.host);
-    println!("  Model ID     : {model_id} ({model_repo}, kv={kv})");
-    println!("  CLI Commands : inkling pi | inkling claude | inkling serve | inkling chat | inkling bench | inkling doctor | inkling service status");
+    println!("  Model ID     : {model_id} ({model_repo}, kv={kv}, ctx={rec_context})");
+    println!("  Pi Harness   : inkling pi   (use `/model` inside Pi for 16k / 32k / 64k / 128k)");
+    println!("  CLI Commands : inkling pi | inkling serve | inkling chat | inkling bench | inkling doctor | inkling service status");
     if service_running {
         println!("  Service      : running in background (`inkling service status` / `inkling service logs`)");
     } else {
         println!("  Start API    : inkling serve --port {chosen_port} --kv {kv} --reasoning-effort {}", args.effort);
     }
 
-    if let Some(m) = chosen_mode {
-        println!();
-        match m {
-            OpenCodeMode::Tui => {
-                println!("  OpenCode TUI : opencode --model inkling-local/{model_id}");
-                if !args.dry_run
-                    && !args.yes
-                    && which_bin("opencode").is_some()
-                    && ask_yes_no(&st, "Launch OpenCode TUI now?", false, args.yes)
-                {
-                    let _ = Command::new("opencode")
-                        .args(["--model", &format!("inkling-local/{model_id}")])
-                        .stdin(Stdio::inherit())
-                        .stdout(Stdio::inherit())
-                        .stderr(Stdio::inherit())
-                        .status();
-                }
-            }
-            OpenCodeMode::Gui => {
-                println!("  OpenCode GUI : open -a OpenCode   (pick `Inkling 2 Mini M5` in model selector)");
-                if !args.dry_run
-                    && !args.yes
-                    && find_opencode_desktop().is_some()
-                    && ask_yes_no(&st, "Open OpenCode Desktop GUI now?", false, args.yes)
-                {
-                    let _ = Command::new("open").args(["-a", "OpenCode"]).status();
-                }
-            }
-            OpenCodeMode::Both => {
-                println!("  OpenCode TUI : opencode --model inkling-local/{model_id}");
-                println!("  OpenCode GUI : open -a OpenCode");
-            }
-            OpenCodeMode::Skip => {}
-        }
+    if pi_ready
+        && !args.no_pi
+        && !args.dry_run
+        && !args.yes
+        && ask_yes_no(&st, "Launch Pi coding agent now?", false, args.yes)
+    {
+        let _ = run_pi(PiArgs {
+            port: chosen_port,
+            model_id: model_id.to_string(),
+            thinking: args.effort.clone(),
+            full: false,
+            dir: None,
+            extra: Vec::new(),
+        })
+        .await;
     }
     println!();
     Ok(())
@@ -1642,58 +1354,6 @@ fn ensure_pi_configured(st: &Style, base_url: &str, model_id: &str, context: usi
     Ok(models_path)
 }
 
-pub async fn run_claude(args: ClaudeArgs) -> Result<()> {
-    let st = Style::detect();
-    let Some(claude_bin) = which_bin("claude") else {
-        st.err(
-            "E040",
-            "`claude` CLI (Claude Code) was not found in PATH",
-            "which claude",
-            "Required to launch Claude Code against http://127.0.0.1.",
-            "Install Claude Code via `brew install --cask claude-code` or https://claude.ai/code.",
-        );
-        bail!("claude binary not found");
-    };
-
-    ensure_daemon_up(&st, args.port).await?;
-
-    let base_url = format!("http://127.0.0.1:{}", args.port);
-    let mut cmd = Command::new(&claude_bin);
-    cmd.env("ANTHROPIC_BASE_URL", &base_url)
-        .env("ANTHROPIC_API_KEY", "local")
-        .env("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
-        .env("ANTHROPIC_SMALL_FAST_MODEL", "claude-haiku-4-5-20251001")
-        .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5-20251001")
-        .env("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-haiku-4-5-20251001")
-        .env("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-haiku-4-5-20251001")
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .args([
-            "--model",
-            "claude-haiku-4-5-20251001",
-            "--effort",
-            &args.effort,
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-            "--setting-sources",
-            "",
-        ]);
-    if !args.full_tools {
-        cmd.args(["--tools", "Bash,Read,Edit,Write,Glob,Grep"]);
-    }
-    if let Some(ref d) = args.dir {
-        cmd.current_dir(d);
-    }
-    cmd.args(&args.extra);
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    let status = cmd.status()?;
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
-    }
-    Ok(())
-}
-
 #[derive(Debug, Args, Clone)]
 pub struct PiArgs {
     /// Local API server port
@@ -1767,35 +1427,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_preserves_existing_mcp_servers_and_keeps_model_when_requested() {
+    fn merge_pi_models_preserves_other_providers_and_adds_context_tiers() {
         let existing = r#"{
-  "mcp": {
-    "aws-mcp": { "type": "local", "command": ["uvx", "mcp-proxy-for-aws@latest"] }
-  },
-  "model": "anthropic/claude-sonnet-4-6"
+  "providers": {
+    "other-local": {
+      "baseUrl": "http://127.0.0.1:9999/v1",
+      "api": "openai-completions",
+      "models": [{ "id": "test-model" }]
+    }
+  }
 }"#;
-        let out = merge_opencode_config(
+        let out = merge_pi_models_config(
             Some(existing),
             "http://127.0.0.1:8080/v1",
             "inkling-2-mini",
-            16384,
-            false,
+            65536,
         )
         .unwrap();
         let val: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
-            val["mcp"]["aws-mcp"]["type"].as_str(),
-            Some("local")
-        );
-        assert_eq!(val["model"].as_str(), Some("anthropic/claude-sonnet-4-6"));
-        assert_eq!(
-            val["providers"]["inkling-local"]["settings"]["baseURL"].as_str(),
-            Some("http://127.0.0.1:8080/v1")
+            val["providers"]["other-local"]["baseUrl"].as_str(),
+            Some("http://127.0.0.1:9999/v1")
         );
         assert_eq!(
-            val["providers"]["inkling-local"]["models"]["inkling-2-mini"]["limit"]["context"].as_u64(),
-            Some(16384)
+            val["providers"]["inkling-local"]["compat"]["supportsDeveloperRole"].as_bool(),
+            Some(false)
         );
+        let models = val["providers"]["inkling-local"]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 5);
+        assert_eq!(models[4]["id"].as_str(), Some("inkling-2-mini-128k"));
+        assert_eq!(models[4]["contextWindow"].as_u64(), Some(131072));
     }
 
     #[test]
@@ -1807,29 +1468,6 @@ mod tests {
         assert_eq!(parse_context_spec("49152").unwrap(), 49152);
         assert!(parse_context_spec("512").is_err());
         assert!(parse_context_spec("abc").is_err());
-    }
-
-    #[test]
-    fn merge_creates_clean_schema_from_empty() {
-        let out = merge_opencode_config(
-            None,
-            "http://127.0.0.1:8081/v1",
-            "inkling-2-mini",
-            65536,
-            true,
-        )
-        .unwrap();
-        let val: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(val["$schema"].as_str(), Some("https://opencode.ai/config.json"));
-        assert_eq!(val["model"].as_str(), Some("inkling-local/inkling-2-mini"));
-        assert_eq!(
-            val["providers"]["inkling-local"]["compatibility"]["reasoningField"].as_str(),
-            Some("reasoning_content")
-        );
-        assert_eq!(
-            val["providers"]["inkling-local"]["models"]["inkling-2-mini-128k"]["limit"]["context"].as_u64(),
-            Some(131072)
-        );
     }
 
     #[test]
