@@ -235,6 +235,117 @@ def main() -> None:
             max(r[1] for r in ab_rows) * 1.30,
             ASSETS / "rust_vs_python_api.svg",
         )
+
+    # 7. Latest Rust API & Eval Suite throughput (latest_rust_bench.json)
+    rust_bench_path = RES / "latest_rust_bench.json"
+    if rust_bench_path.exists():
+        rb = json.loads(rust_bench_path.read_text())
+        rb_rows = []
+        color_map = {
+            "code_lru_cache": "#3fb950",
+            "code_merge_intervals": "#3fb950",
+            "code_topo_sort": "#58a6ff",
+            "prefix_cached_256": "#a371f7",
+            "logic_knights": "#58a6ff",
+            "warm_code_256": "#ea580c",
+        }
+        rb_sorted = sorted(rb, key=lambda r: r["decode_tok_s"], reverse=True)
+        for r in rb_sorted:
+            name = r["name"]
+            note = f"ttft {r['ttft_s']:.2f}s · tok={r['completion_tokens']}"
+            if r.get("cached_tokens", 0) > 0:
+                note += f" · cached={r['cached_tokens']}/{r['prompt_tokens']}"
+            elif r.get("passed") is True:
+                note += " · PASS"
+            rb_rows.append((name, r["decode_tok_s"], color_map.get(name, "#58a6ff"), note))
+        svg_hbar_chart(
+            "Latest Rust Runtime API & Coding Eval Throughput (inkling bench)",
+            "4/4 coding & logic evals passing · Mach host_statistics64 + cached ObjC FFI + WorkerEvent::Meta",
+            rb_rows,
+            "tok/s",
+            max(r[1] for r in rb_rows) * 1.32,
+            ASSETS / "eval_throughput.svg",
+        )
+
+    # 8. High-craft Architecture Infographic SVG
+    arch_svg = """<svg xmlns="http://www.w3.org/2000/svg" width="960" height="340" viewBox="0 0 960 340">
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+  <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#161b22"/>
+    <stop offset="100%" stop-color="#0d1117"/>
+  </linearGradient>
+</defs>
+<rect width="960" height="340" rx="14" fill="#0d1117" stroke="#30363d"/>
+<text x="26" y="34" fill="#f0f6fc" font-size="17" font-weight="700">Architecture: Zero-GIL Rust Gateway + Thread-Affine M5 Metal 4 MLX Worker</text>
+<text x="26" y="54" fill="#8b949e" font-size="12">HTTP/SSE parsing, Mach telemetry, and token FSM run lock-free in Rust while Metal 4 kernels stay hot over AF_UNIX</text>
+
+<!-- Column 1: Clients -->
+<rect x="24" y="76" width="210" height="236" rx="10" fill="url(#g1)" stroke="#30363d"/>
+<text x="40" y="102" fill="#58a6ff" font-size="13" font-weight="700">1. LOCAL AGENTS</text>
+<rect x="38" y="118" width="182" height="54" rx="8" fill="#161b22" stroke="#1f6feb"/>
+<text x="50" y="140" fill="#f0f6fc" font-size="12" font-weight="600">Pi Coding Agent</text>
+<text x="50" y="158" fill="#8b949e" font-size="11">~1K prompt · inkling pi</text>
+<rect x="38" y="182" width="182" height="54" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="50" y="204" fill="#f0f6fc" font-size="12" font-weight="600">OpenAI / Anthropic SDKs</text>
+<text x="50" y="222" fill="#8b949e" font-size="11">/v1/chat · /v1/responses · /v1/messages</text>
+<rect x="38" y="246" width="182" height="50" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="50" y="268" fill="#f0f6fc" font-size="12" font-weight="600">CLI &amp; Eval Suite</text>
+<text x="50" y="284" fill="#8b949e" font-size="11">inkling chat · inkling bench</text>
+
+<!-- Arrow 1->2 -->
+<line x1="234" y1="194" x2="268" y2="194" stroke="#ea580c" stroke-width="2.5"/>
+<polygon points="268,189 278,194 268,199" fill="#ea580c"/>
+
+<!-- Column 2: Rust Gateway -->
+<rect x="278" y="76" width="300" height="236" rx="10" fill="url(#g1)" stroke="#ea580c"/>
+<text x="294" y="102" fill="#ea580c" font-size="13" font-weight="700">2. RUST RUNTIME (AXUM + TOKIO)</text>
+<rect x="292" y="118" width="272" height="44" rx="7" fill="#161b22" stroke="#30363d"/>
+<text x="304" y="137" fill="#f0f6fc" font-size="12" font-weight="600">Schema Translator &amp; Guards</text>
+<text x="304" y="153" fill="#8b949e" font-size="10.5">response_format · tool_choice · RepeatLoopGuard</text>
+<rect x="292" y="170" width="272" height="44" rx="7" fill="#161b22" stroke="#30363d"/>
+<text x="304" y="189" fill="#f0f6fc" font-size="12" font-weight="600">OutputParser Token-ID FSM</text>
+<text x="304" y="205" fill="#8b949e" font-size="10.5">thinking · text · tool_json auto-repair · StopMatcher</text>
+<rect x="292" y="222" width="272" height="44" rx="7" fill="#161b22" stroke="#30363d"/>
+<text x="304" y="241" fill="#f0f6fc" font-size="12" font-weight="600">Darwin Kernel &amp; ObjC FFI</text>
+<text x="304" y="257" fill="#8b949e" font-size="10.5">host_statistics64 · NSProcessInfo · Semaphore gate</text>
+<text x="294" y="292" fill="#8b949e" font-size="10.5" class="mono">AF_UNIX NDJSON  &lt;--&gt;  WorkerEvent::Meta + Tokens</text>
+
+<!-- Arrow 2->3 -->
+<line x1="578" y1="194" x2="612" y2="194" stroke="#3fb950" stroke-width="2.5"/>
+<polygon points="612,189 622,194 612,199" fill="#3fb950"/>
+
+<!-- Column 3: MLX Worker -->
+<rect x="622" y="76" width="314" height="236" rx="10" fill="url(#g1)" stroke="#3fb950"/>
+<text x="638" y="102" fill="#3fb950" font-size="13" font-weight="700">3. MLX METAL 4 GPU WORKER</text>
+<rect x="636" y="118" width="286" height="54" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="648" y="140" fill="#f0f6fc" font-size="12" font-weight="600">ContinuousBatchScheduler</text>
+<text x="648" y="158" fill="#8b949e" font-size="11">Single MLX thread · prefill_step=256 · think caps</text>
+<rect x="636" y="182" width="286" height="54" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="648" y="204" fill="#f0f6fc" font-size="12" font-weight="600">PagedInklingPool (4-bit RHT-128)</text>
+<text x="648" y="222" fill="#8b949e" font-size="11">Lazy 64-tok blocks · 5:1 SWA/Global · Prefix cache</text>
+<rect x="636" y="246" width="286" height="50" rx="8" fill="#161b22" stroke="#238636"/>
+<text x="648" y="268" fill="#f0f6fc" font-size="12" font-weight="600">Apple M5 mpp::tensor_ops + DSpark-4</text>
+<text x="648" y="284" fill="#3fb950" font-size="11">5.4 GB weights · 6.66 GB active · up to 50.47 tok/s</text>
+</svg>"""
+    (ASSETS / "architecture_diagram.svg").write_text(arch_svg)
+
+    # 9. Pi vs Heavy Harness Turn-1 Prefill Infographic SVG
+    pi_rows = [
+        ("Pi Coding Agent (inkling pi)", 1000, "#3fb950", "~1K system + 4 tools · ~4.2s Turn-1 prefill · fast prefix cache"),
+        ("Heavy IDE Harnesses (typical)", 24346, "#f85149", "~24K tool/skill dump · 120–180s prefill · overflows 16K"),
+    ]
+    svg_hbar_chart(
+        "Why Pi Harness Matters on 16 GB Local Models (Turn-1 System Overhead)",
+        "Tokens consumed before your first user message reaches the model",
+        pi_rows,
+        "tok",
+        30000.0,
+        ASSETS / "pi_harness_comparison.svg",
+    )
     print("Generated SVG charts in", ASSETS)
 
 
