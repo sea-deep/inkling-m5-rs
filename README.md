@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/hero_banner.png" alt="inkling-m5-rs — Apple Silicon M5 Rust Runtime" width="100%" />
+<img src="assets/hero_banner.svg" alt="inkling-m5-rs — Apple Silicon M5 Rust Runtime" width="100%" />
 
 # `inkling-m5-rs`
 

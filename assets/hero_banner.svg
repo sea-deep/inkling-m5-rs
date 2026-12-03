@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="260" viewBox="0 0 1200 260">
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0d1117"/>
+    <stop offset="55%" stop-color="#111822"/>
+    <stop offset="100%" stop-color="#0d1117"/>
+  </linearGradient>
+  <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#ea580c"/>
+    <stop offset="50%" stop-color="#58a6ff"/>
+    <stop offset="100%" stop-color="#3fb950"/>
+  </linearGradient>
+  <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+    <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1b222c" stroke-width="1"/>
+  </pattern>
+</defs>
+<rect width="1200" height="260" rx="14" fill="url(#bg)" stroke="#30363d"/>
+<rect width="1200" height="260" rx="14" fill="url(#grid)" opacity="0.65"/>
+<rect x="0" y="0" width="1200" height="4" rx="2" fill="url(#accent)"/>
+
+<!-- Left decorative chip / bus traces -->
+<g stroke="#21262d" stroke-width="1.5" fill="none">
+  <path d="M 880 0 L 880 75 L 920 115 L 1200 115"/>
+  <path d="M 940 0 L 940 55 L 975 90 L 1200 90"/>
+  <path d="M 860 260 L 860 190 L 905 145 L 1200 145"/>
+</g>
+<circle cx="920" cy="115" r="3.5" fill="#ea580c"/>
+<circle cx="975" cy="90" r="3.5" fill="#58a6ff"/>
+<circle cx="905" cy="145" r="3.5" fill="#3fb950"/>
+
+<!-- Right compact telemetry card -->
+<rect x="855" y="42" width="308" height="176" rx="10" fill="#0d1117" stroke="#30363d"/>
+<text x="875" y="68" fill="#8b949e" font-size="11" font-weight="700" class="mono">MACBOOK AIR M5 · 16 GB UMA</text>
+<line x1="875" y1="80" x2="1143" y2="80" stroke="#21262d"/>
+<text x="875" y="106" fill="#c9d1d9" font-size="12">Peak Eval Decode</text>
+<text x="1143" y="106" fill="#3fb950" font-size="13" font-weight="700" text-anchor="end" class="mono">50.47 tok/s</text>
+<text x="875" y="132" fill="#c9d1d9" font-size="12">Active GPU Memory</text>
+<text x="1143" y="132" fill="#58a6ff" font-size="13" font-weight="700" text-anchor="end" class="mono">6.66 GB</text>
+<text x="875" y="158" fill="#c9d1d9" font-size="12">8K Q4 KV Swapouts</text>
+<text x="1143" y="158" fill="#ea580c" font-size="13" font-weight="700" text-anchor="end" class="mono">0 swapouts</text>
+<text x="875" y="184" fill="#c9d1d9" font-size="12">16K Needle Recall</text>
+<text x="1143" y="184" fill="#a371f7" font-size="13" font-weight="700" text-anchor="end" class="mono">100% PASS</text>
+
+<!-- Main Title & Subtitle -->
+<rect x="44" y="42" width="128" height="24" rx="12" fill="#161b22" stroke="#ea580c"/>
+<text x="108" y="58" fill="#ea580c" font-size="11" font-weight="700" text-anchor="middle" class="mono">RUST + MLX M5</text>
+
+<text x="44" y="114" fill="#f0f6fc" font-size="44" font-weight="800" letter-spacing="-0.8">inkling-m5-rs</text>
+<text x="44" y="148" fill="#8b949e" font-size="16">OpenAI &amp; Anthropic Rust Runtime + Pi Coding Harness for Inkling 2 Mini</text>
+
+<!-- Bottom Spec Pills -->
+<g class="mono" font-size="11.5" font-weight="600">
+  <rect x="44" y="180" width="166" height="30" rx="6" fill="#161b22" stroke="#30363d"/>
+  <text x="127" y="199" fill="#f0f6fc" text-anchor="middle">Metal 4 mpp::tensor_ops</text>
+
+  <rect x="222" y="180" width="152" height="30" rx="6" fill="#161b22" stroke="#30363d"/>
+  <text x="298" y="199" fill="#3fb950" text-anchor="middle">4-bit DSpark MTP</text>
+
+  <rect x="386" y="180" width="146" height="30" rx="6" fill="#161b22" stroke="#30363d"/>
+  <text x="459" y="199" fill="#58a6ff" text-anchor="middle">Q4 RHT-128 KV</text>
+
+  <rect x="544" y="180" width="148" height="30" rx="6" fill="#161b22" stroke="#30363d"/>
+  <text x="618" y="199" fill="#a371f7" text-anchor="middle">Pi ~1K Harness</text>
+</g>
+</svg>
